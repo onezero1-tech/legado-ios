@@ -384,7 +384,7 @@ private struct BookTableOfContentsView: View {
             }
             .searchable(text: $searchText, prompt: "搜索目录")
             .task {
-                cachedURLs = (try? await ChapterContentCache.live().cachedChapterURLs(bookURL: book.bookUrl, among: chapters)) ?? []
+                cachedURLs = await ChapterContentCache.live().cachedChapterURLs(bookURL: book.bookUrl, among: chapters)
             }
             .navigationTitle("目录")
             .navigationBarTitleDisplayMode(.inline)
