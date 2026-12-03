@@ -481,17 +481,13 @@ public actor ChapterContentCache {
     }
 
     /// 列出已缓存正文的章节地址（自定义缓存目录视图使用）。
-    public func cachedChapterURLs(bookURL: String, among chapters: [BookChapter]) throws -> Set<String> {
-        let digests = try cachedChapterDigests(bookURL: bookURL)
+    public func cachedChapterURLs(bookURL: String, among chapters: [BookChapter]) async -> Set<String> {
+        let digests = (try? cachedChapterDigests(bookURL: bookURL)) ?? []
         guard !digests.isEmpty else { return [] }
         return Set(chapters.compactMap { chapter in
             guard !chapter.url.isEmpty, digests.contains(digest(chapter.url)) else { return nil }
             return chapter.url
         })
-    }
-
-    public func cachedChapterURLs(bookURL: String, among chapters: [BookChapter]) async -> Set<String> {
-        (try? cachedChapterURLs(bookURL: bookURL, among: chapters)) ?? []
     }
 
     private func cachedChapterDigests(bookURL: String) throws -> Set<String> {
@@ -604,6 +600,11 @@ public actor ChapterContentCoordinator {
     public init(loader: any ChapterContentLoading = NetworkBookService(), cache: ChapterContentCache = .live()) {
         self.loader = loader
         self.cache = cache
+    }
+
+    /// 列出该书已缓存正文的章节地址（书籍详情页缓存标识使用）。
+    public func cachedChapterURLs(bookURL: String, among chapters: [BookChapter]) async -> Set<String> {
+        await cache.cachedChapterURLs(bookURL: bookURL, among: chapters)
     }
 
     public func cachedContent(book: Book, chapter: BookChapter, source: BookSource) async -> CoordinatedChapterContent? {
