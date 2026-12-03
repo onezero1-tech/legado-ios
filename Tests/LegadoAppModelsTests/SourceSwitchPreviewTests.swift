@@ -89,7 +89,7 @@ struct SourceSwitchPreviewTests {
                                                 suspended: Set(ids))
         let directory = SourcePreviewDirectoryLoader(exactForAll: true)
         let service = BookSourceSwitchService(detailLoader: directory, chapterLoader: directory, contentLoader: loader)
-        let model = SourceSwitchViewModel(book: book, service: service, candidates: candidates,
+        let model = SourceSwitchPreviewModel(book: book, service: service, candidates: candidates,
                                           referenceService: SourcePreviewReference(value: nil), cache: SourceSwitchCache())
         let load = Task { await model.load(sources: sources) }
         await loader.waitForRequest("c")
@@ -105,7 +105,7 @@ struct SourceSwitchPreviewTests {
             BookSourceCandidate(book: SearchBook(bookURL: "https://books.example/1", origin: "https://alpha.example", originName: "远方书库", type: 0, name: "书"), score: 190),
             BookSourceCandidate(book: SearchBook(bookURL: "https://books.example/2", origin: "https://beta.example", originName: "远方听书", type: 1, name: "书"), score: 110)
         ]
-        let model = SourceSwitchViewModel(book: Book(bookUrl: "old-book", name: "书"), candidates: candidates)
+        let model = SourceSwitchPreviewModel(book: Book(bookUrl: "old-book", name: "书"), candidates: candidates)
         model.sourceQuery = " 远方\n"
         #expect(model.filteredCandidates == candidates)
         model.sourceQuery = "听书"
@@ -285,13 +285,13 @@ struct SourceSwitchPreviewTests {
         let directory = SourcePreviewDirectoryLoader(exactForAll: true)
         let service = BookSourceSwitchService(searcher: PartialSourceSearch(tracker: tracker), detailLoader: directory,
             chapterLoader: directory, contentLoader: f.loader)
-        let model = SourceSwitchViewModel(book: f.book, service: service, referenceService: f.referenceService, cache: f.cache)
+        let model = SourceSwitchPreviewModel(book: f.book, service: service, referenceService: f.referenceService, cache: f.cache)
         let pending = Task { await model.load(sources: f.sources) }
         while model.verificationStates[f.candidates[0].id] != .ready { await Task.yield() }
         model.cancelSelection()
         await tracker.finishFirst()
         await pending.value
-        let reopened = SourceSwitchViewModel(book: f.book, service: service, referenceService: f.referenceService, cache: f.cache)
+        let reopened = SourceSwitchPreviewModel(book: f.book, service: service, referenceService: f.referenceService, cache: f.cache)
         await reopened.load(sources: f.sources)
         #expect(reopened.loadedFromCache)
         #expect(await tracker.sourceLists == [["a", "b"], ["b"]])
@@ -381,13 +381,13 @@ struct SourceSwitchPreviewTests {
         let f = SourcePreviewFixture(automatic: true)
         let reference = SourceChapterReference(provider: "QQ 阅读", chapterTitle: "第二章 灯塔", url: "new", content: "新参照")
         let delayed = DelayedFirstSourceReference(current: reference)
-        let model = SourceSwitchViewModel(book: f.book, service: f.service, referenceService: delayed, cache: f.cache)
+        let model = SourceSwitchPreviewModel(book: f.book, service: f.service, referenceService: delayed, cache: f.cache)
         let old = Task { await model.load(sources: f.sources) }
         await delayed.waitForFirst()
         await model.refresh(sources: f.sources)
         await delayed.finishFirst()
         await old.value
-        let reopened = SourceSwitchViewModel(book: f.book, service: f.service, referenceService: delayed, cache: f.cache)
+        let reopened = SourceSwitchPreviewModel(book: f.book, service: f.service, referenceService: delayed, cache: f.cache)
         await reopened.load(sources: f.sources)
         #expect(reopened.reference == reference)
         #expect(await delayed.requests == 2)
@@ -402,7 +402,7 @@ private struct SourcePreviewFixture {
     let oldChapters: [BookChapter]
     let repository: InMemoryBookChapterRepository
     let loader: SourcePreviewContentLoader
-    let model: SourceSwitchViewModel
+    let model: SourceSwitchPreviewModel
     let cache: SourceSwitchCache
     let searcher: SourcePreviewSearch
     let service: BookSourceSwitchService
@@ -436,12 +436,12 @@ private struct SourcePreviewFixture {
         service = BookSourceSwitchService(searcher: searcher,
                                               detailLoader: directory, chapterLoader: directory,
                                               contentLoader: loader)
-        model = SourceSwitchViewModel(book: current, service: service, candidates: automatic ? [] : candidates,
+        model = SourceSwitchPreviewModel(book: current, service: service, candidates: automatic ? [] : candidates,
                                       referenceService: referenceService, cache: cache)
     }
 
-    func reopen(book: Book? = nil, cache: SourceSwitchCache? = nil) -> SourceSwitchViewModel {
-        SourceSwitchViewModel(book: book ?? self.book, service: service, referenceService: referenceService, cache: cache ?? self.cache)
+    func reopen(book: Book? = nil, cache: SourceSwitchCache? = nil) -> SourceSwitchPreviewModel {
+        SourceSwitchPreviewModel(book: book ?? self.book, service: service, referenceService: referenceService, cache: cache ?? self.cache)
     }
 }
 
