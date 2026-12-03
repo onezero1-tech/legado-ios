@@ -5,7 +5,7 @@ import LegadoCore
 #endif
 
 @MainActor
-final class SourceSwitchViewModel: ObservableObject {
+final class SourceSwitchPreviewModel: ObservableObject {
     enum State: Equatable { case idle, searching, ready, empty }
     enum VerificationState: Equatable { case waiting, loading, ready, chapterUnmatched, failed }
     enum ReferenceState: Equatable { case idle, loading, ready, unavailable }
