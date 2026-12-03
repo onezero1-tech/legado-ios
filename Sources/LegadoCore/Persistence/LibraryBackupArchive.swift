@@ -3,7 +3,9 @@ import CryptoKit
 
 public struct LibraryBackupManifest: Codable, Sendable {
     public struct Attachment: Codable, Sendable {
-        public var path: String; public var bytes: Int64; public var checksum: String
+        public var path: String
+        public var bytes: Int64
+        public var checksum: String
     }
     public var version = 1
     public var createdAt: Date
@@ -11,10 +13,18 @@ public struct LibraryBackupManifest: Codable, Sendable {
     public var attachments: [Attachment]
 }
 
-public struct PreparedLibraryBackup: Identifiable, Sendable {
+public final class PreparedLibraryBackup: Identifiable, Sendable {
     public let id: UUID
     public let manifest: LibraryBackupManifest
     public let directory: URL
+
+    fileprivate init(id: UUID, manifest: LibraryBackupManifest, directory: URL) {
+        self.id = id
+        self.manifest = manifest
+        self.directory = directory
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
 }
 
 /// A bounded, streaming single-file archive; attachments are never decoded into one large Data value.
@@ -38,9 +48,12 @@ public enum LibraryBackupArchive {
         let manifest = LibraryBackupManifest(createdAt: Date(), snapshot: snapshot, attachments: descriptors)
         let data = try LibrarySnapshot.encode(manifest)
         guard data.count <= manifestLimit else { throw LibraryBackupError.tooLarge }
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let manager = FileManager.default
+        let staging = destination.deletingLastPathComponent().appendingPathComponent(".backup-" + UUID().uuidString)
+        guard manager.createFile(atPath: staging.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+        defer { try? manager.removeItem(at: staging) }
         do {
-            let output = try FileHandle(forWritingTo: destination)
+            let output = try FileHandle(forWritingTo: staging)
             defer { try? output.close() }
             try output.write(contentsOf: magic)
             var length = UInt64(data.count).bigEndian
@@ -53,7 +66,12 @@ public enum LibraryBackupArchive {
                 guard digest == descriptor.checksum else { throw LibraryBackupError.changed }
             }
             try output.synchronize()
-        } catch { try? FileManager.default.removeItem(at: destination); throw error }
+        }
+        if manager.fileExists(atPath: destination.path) {
+            _ = try manager.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try manager.moveItem(at: staging, to: destination)
+        }
     }
 
     public static func prepare(_ source: URL) throws -> PreparedLibraryBackup {
@@ -70,16 +88,17 @@ public enum LibraryBackupArchive {
         guard manifest.version == 1 else { throw LibraryBackupError.unsupportedVersion }
         _ = try manifest.snapshot.validated()
         guard manifest.attachments.count <= 50_000,
-              Set(manifest.attachments.map(\.path)).count == manifest.attachments.count else { throw LibraryBackupError.invalid("附件数量或路径重复") }
+              Set(manifest.attachments.map { $0.path.precomposedStringWithCanonicalMapping.lowercased() }).count == manifest.attachments.count else { throw LibraryBackupError.invalid("附件数量或路径重复") }
         var total: Int64 = 0
         for file in manifest.attachments {
             try validate(path: file.path, bytes: file.bytes)
             total += file.bytes
             guard total <= totalLimit, file.checksum.count == 64 else { throw LibraryBackupError.tooLarge }
         }
+        let paths = Set(manifest.attachments.map(\.path))
         for book in manifest.snapshot.books where book.origin == "local" {
             guard let url = URL(string: book.bookUrl), url.isFileURL,
-                  manifest.attachments.contains(where: { $0.path == "local/" + url.lastPathComponent }) else {
+                  paths.contains("local/" + url.lastPathComponent) else {
                 throw LibraryBackupError.invalid("本地书缺少对应文件")
             }
         }
@@ -90,21 +109,29 @@ public enum LibraryBackupArchive {
         do {
             for file in manifest.attachments {
                 let target = directory.appendingPathComponent(file.path)
-                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                FileManager.default.createFile(atPath: target.path, contents: nil)
-                let output = try FileHandle(forWritingTo: target)
-                defer { try? output.close() }
+                var output: FileHandle?
+                if file.path.hasPrefix("local/") {
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    guard FileManager.default.createFile(atPath: target.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+                    output = try FileHandle(forWritingTo: target)
+                }
+                defer { try? output?.close() }
                 var remaining = file.bytes
                 var hash = SHA256()
                 while remaining > 0 {
                     try Task.checkCancellation()
                     let chunk = try read(input, count: Int(min(remaining, 1024 * 1024)))
-                    hash.update(data: chunk); try output.write(contentsOf: chunk); remaining -= Int64(chunk.count)
+                    hash.update(data: chunk)
+                    try output?.write(contentsOf: chunk)
+                    remaining -= Int64(chunk.count)
                 }
                 guard hex(hash.finalize()) == file.checksum else { throw LibraryBackupError.invalid("附件校验失败：\(file.path)") }
             }
             return PreparedLibraryBackup(id: UUID(), manifest: manifest, directory: directory)
-        } catch { try? FileManager.default.removeItem(at: directory); throw error }
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
 
     private static func validate(path: String, bytes: Int64) throws {
@@ -132,18 +159,26 @@ public enum LibraryBackupArchive {
         return data
     }
     private static func hashFile(_ url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
         var hash = SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty { try Task.checkCancellation(); hash.update(data: data) }
+        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: data)
+        }
         return hex(hash.finalize())
     }
     private static func copy(_ url: URL, output: FileHandle, bytes: Int64) throws -> String {
-        let input = try FileHandle(forReadingFrom: url); defer { try? input.close() }
-        var hash = SHA256(); var remaining = bytes
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var hash = SHA256()
+        var remaining = bytes
         while remaining > 0 {
             try Task.checkCancellation()
             let data = try read(input, count: Int(min(remaining, 1024 * 1024)))
-            try output.write(contentsOf: data); hash.update(data: data); remaining -= Int64(data.count)
+            try output.write(contentsOf: data)
+            hash.update(data: data)
+            remaining -= Int64(data.count)
         }
         guard try input.read(upToCount: 1)?.isEmpty != false else { throw LibraryBackupError.changed }
         return hex(hash.finalize())
@@ -151,49 +186,125 @@ public enum LibraryBackupArchive {
     private static func hex(_ hash: SHA256.Digest) -> String { hash.map { String(format: "%02x", $0) }.joined() }
 }
 
+public struct LibraryBackupExportResult: Sendable {
+    public let url: URL
+    public let skippedLocalBooks: [String]
+}
+
 public actor LibraryBackupService {
+    private static let ioQueue = DispatchQueue(label: "Legado.LibraryBackupIO", qos: .userInitiated, attributes: .concurrent)
+
     private let database: LegadoDatabase
     private let support: URL
+    // Fork additions: chapter-cache attachments and an isolated defaults suite for demo/preview restores.
     private let cache: URL
     private let defaults: UserDefaults
-    private let removeJournal: @Sendable (URL) throws -> Void
-    private var applying = false
     private var rulesURL: URL { support.appendingPathComponent("replace-rules.json") }
-    private var journalURL: URL { support.appendingPathComponent("library-import-journal.json") }
 
-    public init(database: LegadoDatabase, support: URL, cache: URL, defaultsSuite: String? = nil,
-                removeJournal: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) {
-        self.database = database; self.support = support; self.cache = cache
-        self.removeJournal = removeJournal
-        defaults = defaultsSuite.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    public init(database: LegadoDatabase, support: URL,
+                cache: URL? = nil, defaultsSuite: String? = nil) {
+        self.database = database
+        self.support = support
+        self.cache = cache ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Legado/Chapters", isDirectory: true)
+        self.defaults = defaultsSuite.flatMap(UserDefaults.init(suiteName:)) ?? .standard
     }
+
     public static func live() throws -> LibraryBackupService {
-        .init(database: try LegadoDatabase(url: LegadoDatabase.defaultURL()), support: LegadoDatabase.defaultURL().deletingLastPathComponent(),
-              cache: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Legado/Chapters"))
+        let location = LegadoDatabase.defaultURL()
+        return .init(database: try LegadoDatabase.shared(url: location), support: location.deletingLastPathComponent())
     }
-    public func snapshot(includeChapters: Bool = true) async throws -> LibrarySnapshot {
-        try await recoverInterruptedImport()
-        guard !applying else { throw LibraryCloudError.busy }
-        applying = true; defer { applying = false }
-        var value = try await database.librarySnapshot(includeChapters: includeChapters)
-        value.replaceRules = try readRules()
-        value.preferences = try LibraryPreferences.read(defaults)
-        return value
+
+    private static func runBlockingIO<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            ioQueue.async {
+                continuation.resume(with: Result { try operation() })
+            }
+        }
     }
+
+    public func snapshot() async throws -> LibrarySnapshot {
+        try await database.librarySnapshot(legacyRulesURL: rulesURL)
+    }
+
+    public func apply(_ value: LibrarySnapshot, expected: LibrarySnapshot) async throws {
+        try await database.applyLibrarySnapshot(value, expected: expected, legacyRulesURL: rulesURL)
+    }
+
+    public func export(includeLocalBooks: Bool) async throws -> URL {
+        try await exportDetailed(includeLocalBooks: includeLocalBooks).url
+    }
+
+    public func exportDetailed(includeLocalBooks: Bool) async throws -> LibraryBackupExportResult {
+        var value = try await snapshot()
+        var files: [String: URL] = [:]
+        var skippedLocalBooks: [String] = []
+        if includeLocalBooks {
+            let localFolder = support.appendingPathComponent("LocalBooks", isDirectory: true)
+            let localFolderPath = localFolder.resolvingSymlinksInPath().standardizedFileURL.path
+            var missingIDs = Set<String>()
+            for index in value.books.indices where value.books[index].origin == "local" {
+                guard let url = URL(string: value.books[index].bookUrl), url.isFileURL else {
+                    missingIDs.insert(value.books[index].id)
+                    skippedLocalBooks.append(value.books[index].name)
+                    continue
+                }
+                let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+                let candidate: URL
+                if resolvedParent == localFolderPath, FileManager.default.fileExists(atPath: url.path) {
+                    candidate = url
+                } else {
+                    // Recover books whose saved absolute path came from a previous iOS container UUID.
+                    let recovered = localFolder.appendingPathComponent(url.lastPathComponent)
+                    guard FileManager.default.fileExists(atPath: recovered.path) else {
+                        missingIDs.insert(value.books[index].id)
+                        skippedLocalBooks.append(value.books[index].name)
+                        continue
+                    }
+                    candidate = recovered
+                }
+                files["local/" + candidate.lastPathComponent] = candidate
+                let portable = URL(fileURLWithPath: "/local").appendingPathComponent(candidate.lastPathComponent)
+                value.relocateLocalBook(at: index, to: portable.absoluteString)
+            }
+            if !missingIDs.isEmpty {
+                value.books.removeAll { missingIDs.contains($0.id) }
+                let retained = Set(value.books.map(\.id))
+                value.chapters = value.chapters.filter { retained.contains($0.key) }
+            }
+        } else {
+            value.books.removeAll { $0.origin == "local" }
+            let retained = Set(value.books.map(\.id))
+            value.chapters = value.chapters.filter { retained.contains($0.key) }
+        }
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("小浣熊阅读-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).legadobackup")
+        let snapshotToWrite = value
+        let filesToWrite = files
+        try await Self.runBlockingIO {
+            try LibraryBackupArchive.write(snapshot: snapshotToWrite, files: filesToWrite, to: destination)
+        }
+        return LibraryBackupExportResult(url: destination, skippedLocalBooks: skippedLocalBooks)
+    }
+
+    /// Fork: export a cloud backup that can optionally bundle cached chapter JSON files.
     public func export(includeLocalBooks: Bool, includeCachedChapters: Bool) async throws -> URL {
         var value = try await snapshot()
         var files: [String: URL] = [:]
         if includeLocalBooks {
+            let localFolder = support.appendingPathComponent("LocalBooks", isDirectory: true)
             for book in value.books where book.origin == "local" {
                 guard let url = URL(string: book.bookUrl), url.isFileURL,
-                      url.deletingLastPathComponent().standardizedFileURL == support.appendingPathComponent("LocalBooks").standardizedFileURL else {
+                      url.deletingLastPathComponent().standardizedFileURL == localFolder.standardizedFileURL,
+                      FileManager.default.fileExists(atPath: url.path) else {
                     throw LibraryBackupError.invalid("本地书文件位置不正确")
                 }
                 files["local/" + url.lastPathComponent] = url
             }
         } else {
             value.books.removeAll { $0.origin == "local" }
-            value.chapters = value.chapters.filter { key, _ in value.books.contains { $0.id == key } }
+            let retained = Set(value.books.map(\.id))
+            value.chapters = value.chapters.filter { retained.contains($0.key) }
         }
         if includeCachedChapters, FileManager.default.fileExists(atPath: cache.path) {
             for url in try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
@@ -201,36 +312,57 @@ public actor LibraryBackupService {
             }
         }
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("小浣熊阅读-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).legadobackup")
-        try LibraryBackupArchive.write(snapshot: value, files: files, to: destination)
-        return destination
-    }
-    public func prepare(_ url: URL) throws -> PreparedLibraryBackup {
-        var coordinationError: NSError?
-        var result: Result<PreparedLibraryBackup, Error>?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
-            result = Result { try LibraryBackupArchive.prepare(readable) }
+        let snapshotToWrite = value
+        let filesToWrite = files
+        return try await Self.runBlockingIO {
+            try LibraryBackupArchive.write(snapshot: snapshotToWrite, files: filesToWrite, to: destination)
+            return destination
         }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw LibraryBackupError.invalid("无法读取备份文件") }
-        return try result.get()
     }
-    public func cleanup(_ prepared: PreparedLibraryBackup) { try? FileManager.default.removeItem(at: prepared.directory) }
+
+    /// Fork: kept for call-site compatibility; PreparedLibraryBackup cleans itself up on deinit.
+    public func cleanup(_ prepared: PreparedLibraryBackup) {
+        try? FileManager.default.removeItem(at: prepared.directory)
+    }
+
+    /// Fork: the upstream restore flow commits the database transaction atomically,
+    /// so there is no separate import journal to recover.
+    public func recoverInterruptedImport() async throws {}
+
+    public func prepare(_ url: URL) async throws -> PreparedLibraryBackup {
+        try await Self.runBlockingIO {
+            var coordinationError: NSError?
+            var result: Result<PreparedLibraryBackup, Error>?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+                result = Result { try LibraryBackupArchive.prepare(readable) }
+            }
+            if let coordinationError { throw coordinationError }
+            guard let result else { throw LibraryBackupError.invalid("无法读取备份文件") }
+            return try result.get()
+        }
+    }
 
     public func restore(_ prepared: PreparedLibraryBackup) async throws {
         var incoming = prepared.manifest.snapshot
-        let before = try await snapshot()
-        let skipped = incoming.books.filter { book in book.origin == "local" && before.books.contains { $0.origin != "local" && $0.name == book.name && $0.author == book.author } }
-        incoming.books.removeAll { book in skipped.contains { $0.id == book.id } }
-        for book in skipped { incoming.chapters.removeValue(forKey: book.id) }
+        let before = try await snapshot().validated()
+        try incoming.alignGroups(with: before.groups)
+        let networkWorks = Set(before.books.filter { $0.origin != "local" }.map { [$0.name, $0.author] })
+        let skipped = Set(incoming.books.filter { $0.origin == "local" && networkWorks.contains([$0.name, $0.author]) }.map(\.id))
+        incoming.books.removeAll { skipped.contains($0.id) }
+        incoming.chapters = incoming.chapters.filter { !skipped.contains($0.key) }
+        let localBooks = before.books.filter { $0.origin == "local" }
+        let localByID = Dictionary(uniqueKeysWithValues: localBooks.map { ($0.id, $0) })
+        let localByWork = Dictionary(uniqueKeysWithValues: localBooks.map { ([$0.name, $0.author], $0) })
         var retainedLocalBooks = Set<String>()
         var missingLocalBooks = Set<String>()
         var localAttachments: [String: [Int]] = [:]
         for index in incoming.books.indices where incoming.books[index].origin == "local" {
             let book = incoming.books[index]
             if let name = URL(string: book.bookUrl)?.lastPathComponent { localAttachments[name, default: []].append(index) }
-            guard var existing = before.books.first(where: { $0.origin == "local" && ($0.id == book.id || ($0.name == book.name && $0.author == book.author)) }) else { continue }
+            guard var existing = localByID[book.id] ?? localByWork[[book.name, book.author]] else { continue }
             // Keep the local file and metadata; the normal merge still chooses progress by its timestamp.
             existing.copyProgress(from: book)
+            existing.group |= book.group
             incoming.relocateLocalBook(at: index, to: existing.bookUrl)
             incoming.books[index] = existing
             if Self.hasReadableLocalFile(existing) { retainedLocalBooks.insert(existing.id) }
@@ -238,46 +370,72 @@ public actor LibraryBackupService {
         }
         var created: [URL] = []
         var replacements: [String: String] = [:]
+        let supportDirectory = support
+        let cacheDirectory = cache
         do {
-            for attachment in prepared.manifest.attachments {
+            for attachment in prepared.manifest.attachments where attachment.path.hasPrefix("chapters/") {
+                // Cached chapter JSON files: install into the chapter cache when not already present.
                 let source = prepared.directory.appendingPathComponent(attachment.path)
-                let local = attachment.path.hasPrefix("local/")
-                let matchingBooks = (localAttachments[source.lastPathComponent] ?? []).filter { !retainedLocalBooks.contains(incoming.books[$0].id) }
-                if local, matchingBooks.isEmpty { continue }
-                var stem = source.deletingPathExtension().lastPathComponent
-                while stem.utf8.count > 180 { stem.removeLast() }
-                let target = local ? support.appendingPathComponent("LocalBooks/\(stem)-\(attachment.checksum.prefix(12)).\(source.pathExtension.lowercased())") : cache.appendingPathComponent(source.lastPathComponent)
+                let target = cacheDirectory.appendingPathComponent(source.lastPathComponent)
                 if !FileManager.default.fileExists(atPath: target.path) {
-                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let staging = target.deletingLastPathComponent().appendingPathComponent(".restore-\(UUID().uuidString)")
+                    let staging = cacheDirectory.appendingPathComponent(".restore-" + UUID().uuidString)
+                    try await Self.runBlockingIO {
+                        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+                        do {
+                            try FileManager.default.copyItem(at: source, to: staging)
+                            try FileManager.default.moveItem(at: staging, to: target)
+                        } catch {
+                            try? FileManager.default.removeItem(at: staging)
+                            throw error
+                        }
+                    }
+                }
+            }
+            for attachment in prepared.manifest.attachments where attachment.path.hasPrefix("local/") {
+                let source = prepared.directory.appendingPathComponent(attachment.path)
+                let matchingBooks = (localAttachments[source.lastPathComponent] ?? []).filter { !retainedLocalBooks.contains(incoming.books[$0].id) }
+                if matchingBooks.isEmpty { continue }
+                // Each restore owns its files until the database transaction commits.
+                // A failed concurrent restore can only remove the copies it created.
+                let target = try await Self.runBlockingIO { () -> URL in
+                    let folder = supportDirectory.appendingPathComponent("LocalBooks", isDirectory: true)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    var stem = source.deletingPathExtension().lastPathComponent
+                    while stem.utf8.count > 160 { stem.removeLast() }
+                    let destination = folder.appendingPathComponent(stem + "-" + UUID().uuidString).appendingPathExtension(source.pathExtension)
+                    let staging = folder.appendingPathComponent(".restore-" + UUID().uuidString)
                     do {
                         try FileManager.default.copyItem(at: source, to: staging)
-                        try FileManager.default.moveItem(at: staging, to: target); created.append(target)
-                    } catch { try? FileManager.default.removeItem(at: staging); throw error }
-                } else {
-                    let attributes = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                    guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else { throw LibraryBackupError.invalid("目标文件不是普通文件") }
-                }
-                if local {
-                    for index in matchingBooks {
-                        let old = incoming.books[index].id
-                        incoming.relocateLocalBook(at: index, to: target.absoluteString)
-                        if missingLocalBooks.contains(old) { replacements[old] = target.absoluteString }
+                        try FileManager.default.moveItem(at: staging, to: destination)
+                        return destination
+                    } catch {
+                        try? FileManager.default.removeItem(at: staging)
+                        throw error
                     }
+                }
+                created.append(target)
+                for index in matchingBooks {
+                    let old = incoming.books[index].id
+                    incoming.relocateLocalBook(at: index, to: target.absoluteString)
+                    if missingLocalBooks.contains(old) { replacements[old] = target.absoluteString }
                 }
             }
             guard incoming.books.filter({ $0.origin == "local" }).allSatisfy(Self.hasReadableLocalFile) else {
                 throw LibraryBackupError.invalid("备份未能恢复可读取的本地书文件")
             }
-            let existing = try await snapshot()
-            var current = existing
+            var current = before
             for (old, replacement) in replacements {
                 if let index = current.books.firstIndex(where: { $0.id == old }) {
                     current.relocateLocalBook(at: index, to: replacement)
                 }
             }
-            try await apply(current.merging(incoming), expected: existing)
-        } catch { for url in created { try? FileManager.default.removeItem(at: url) }; throw error }
+            _ = try incoming.validated()
+            _ = try current.validated()
+            try await apply(current.merging(incoming), expected: before)
+        } catch {
+            for url in created { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
     }
 
     private static func hasReadableLocalFile(_ book: Book) -> Bool {
@@ -289,84 +447,56 @@ public actor LibraryBackupService {
         return true
     }
 
-    public func apply(_ value: LibrarySnapshot, expected: LibrarySnapshot) async throws {
-        try await recoverInterruptedImport()
-        guard !applying else { throw LibraryCloudError.busy }
-        applying = true; defer { applying = false }
-        _ = try value.validated()
-        guard try readRules() == expected.replaceRules, try LibraryPreferences.read(defaults) == expected.preferences else { throw LibraryBackupError.changed }
-        let journal = LibraryImportJournal(id: UUID().uuidString, oldPreferences: expected.preferences,
-            newPreferences: value.preferences, oldRules: expected.replaceRules, newRules: value.replaceRules)
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        try LibrarySnapshot.encode(journal).write(to: journalURL, options: .atomic)
-        var databaseCommitted = false
-        do {
-            try applyJournal(journal, committed: true)
-            try await database.applyLibrarySnapshot(value, expected: expected, transactionID: journal.id)
-            databaseCommitted = true
-            try removeJournal(journalURL)
-        } catch {
-            if databaseCommitted {
-                // A cleanup failure must not make restore remove attachments already referenced by committed books.
-                DiagnosticLog.shared.record(.error, category: "备份", message: "数据已恢复，恢复日志稍后清理：\(error.localizedDescription)")
-                return
-            }
-            // Keep the journal if rollback cannot finish; startup will use SQLite's commit marker.
-            do {
-                let committed = try await database.cacheValue(for: "library.lastImport", now: 0) == journal.id
-                var recovery = journal
-                if !committed {
-                    let current = try LibraryPreferences.read(defaults)
-                    for key in LibraryPreferences.keys where current[key] != journal.newPreferences[key] { recovery.oldPreferences[key] = current[key] }
-                    let rules = try readRules()
-                    if rules != journal.newRules { recovery.oldRules = rules }
-                    try LibrarySnapshot.encode(recovery).write(to: journalURL, options: .atomic)
-                }
-                try applyJournal(recovery, committed: committed)
-                try removeJournal(journalURL)
-            } catch { DiagnosticLog.shared.record(.error, category: "备份", message: "恢复日志将在下次启动时重试：\(error.localizedDescription)") }
-            throw error
-        }
-    }
-
-    public func recoverInterruptedImport() async throws {
-        guard !applying else { throw LibraryCloudError.busy }
-        guard FileManager.default.fileExists(atPath: journalURL.path) else { return }
-        applying = true; defer { applying = false }
-        let journal = try JSONDecoder().decode(LibraryImportJournal.self, from: Data(contentsOf: journalURL))
-        let committed = try await database.cacheValue(for: "library.lastImport", now: 0) == journal.id
-        try applyJournal(journal, committed: committed)
-        try removeJournal(journalURL)
-    }
-    private func applyJournal(_ journal: LibraryImportJournal, committed: Bool) throws {
-        let preferences = committed ? journal.newPreferences : journal.oldPreferences
-        try LibraryPreferences.write(preferences, to: defaults)
-        try LibrarySnapshot.encode(committed ? journal.newRules : journal.oldRules).write(to: rulesURL, options: .atomic)
-        defaults.synchronize()
-    }
-    private func readRules() throws -> [ReplaceRule] {
-        guard FileManager.default.fileExists(atPath: rulesURL.path) else { return [] }
-        return try JSONDecoder().decode([ReplaceRule].self, from: Data(contentsOf: rulesURL))
-    }
 }
 
 private extension LibrarySnapshot {
+    mutating func alignGroups(with existing: [BookGroup]) throws {
+        var occupied = Set(existing.filter { $0.id > 0 }.map(\.id))
+        var names = Dictionary(existing.filter { $0.id > 0 }.map { ($0.groupName, $0.id) }, uniquingKeysWith: { first, _ in first })
+        var mapped: [Int64: Int64] = [:]
+        var additions: [BookGroup] = []
+        for var group in groups {
+            if group.id <= 0 {
+                if !existing.contains(where: { $0.id == group.id }) { additions.append(group) }
+                continue
+            }
+            let old = group.id
+            if let id = names[group.groupName] {
+                mapped[old] = id
+                continue
+            }
+            if occupied.contains(old) {
+                guard let free = (0..<63).map({ Int64(1) << $0 }).first(where: { !occupied.contains($0) }) else {
+                    throw LibraryBackupError.invalid("书架分组数量超出上限")
+                }
+                group.groupId = free
+            }
+            occupied.insert(group.id)
+            names[group.groupName] = group.id
+            mapped[old] = group.id
+            additions.append(group)
+        }
+        groups = additions
+        for index in books.indices {
+            let mask = books[index].group
+            books[index].group = mapped.reduce(Int64(0)) { value, entry in
+                mask & entry.key == 0 ? value : value | entry.value
+            }
+        }
+    }
+
     mutating func relocateLocalBook(at index: Int, to url: String) {
         let old = books[index].bookUrl
         books[index].bookUrl = url
         if books[index].tocUrl == old { books[index].tocUrl = url }
         if let chapters = chapters.removeValue(forKey: old) {
             self.chapters[url] = chapters.map { chapter in
-                var chapter = chapter; chapter.bookUrl = url
-                if chapter.url.hasPrefix(old) { chapter.url = url + chapter.url.dropFirst(old.count) }
+                var chapter = chapter
+                chapter.bookUrl = url
+                if chapter.baseUrl == old { chapter.baseUrl = url }
+                if chapter.url.hasPrefix(old + "#") || chapter.url == old { chapter.url = url + chapter.url.dropFirst(old.count) }
                 return chapter
             }
         }
     }
-}
-
-struct LibraryImportJournal: Codable {
-    var id: String
-    var oldPreferences: [String: JSONValue]; var newPreferences: [String: JSONValue]
-    var oldRules: [ReplaceRule]; var newRules: [ReplaceRule]
 }

@@ -46,7 +46,7 @@ public actor LibrarySyncCoordinator {
             try Task.checkCancellation()
             guard try await cloud.accountIdentifier() == account else { throw LibraryCloudError.accountChanged }
             let remote = try await cloud.fetch()
-            let expected = try await service.snapshot(includeChapters: false)
+            let expected = try await service.snapshot()
             let visibleBaseline = try excludingHiddenBooks(from: baseline, local: expected)
             let merged = try LibrarySyncDocument.reconcile(local: expected, baseline: visibleBaseline, remote: remote.document,
                 device: device, now: Int64(Date().timeIntervalSince1970 * 1000))
@@ -60,6 +60,9 @@ public actor LibrarySyncCoordinator {
                 let localBooks = expected.books.filter { $0.origin == "local" }
                 value.books.removeAll { book in localBooks.contains { $0.name == book.name && $0.author == book.author } }
                 value.books.append(contentsOf: localBooks)
+                // Metadata-only sync: keep the local chapter directories so apply cannot clobber
+                // concurrent chapter refreshes (fork protection from 8c81738).
+                value.chapters = expected.chapters
                 try await service.apply(value, expected: expected)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 // Only books actually represented locally can later become local deletions.

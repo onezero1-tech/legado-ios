@@ -129,6 +129,10 @@ public struct ContentRule: Codable, Hashable, Sendable {
 
 public struct ReviewRule: Codable, Hashable, Sendable {
     public var reviewUrl: String?
+    public var reviewList: String?
+    public var nextReviewUrl: String?
+    public var idRule: String?
+    public var authorRule: String?
     public var avatarRule: String?
     public var contentRule: String?
     public var postTimeRule: String?
@@ -139,5 +143,26 @@ public struct ReviewRule: Codable, Hashable, Sendable {
     public var postQuoteUrl: String?
     public var deleteUrl: String?
 
+    public var supportsChapterComments: Bool {
+        [reviewUrl, contentRule].allSatisfy {
+            !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    public var supportsChapterCommentsPage: Bool {
+        !(reviewUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            (contentRule ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public init() {}
+}
+
+extension BookSource {
+    public func testKeyword(fallback: String) -> String {
+        guard let word = ruleSearch?.checkKeyWord?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !word.isEmpty, word.count <= 128,
+              !["http://", "https://", "::", "++", "--", "\n"].contains(where: word.lowercased().contains)
+        else { return fallback }
+        return word
+    }
 }

@@ -55,6 +55,7 @@ public struct BookSourceSwitchReport: Codable, Sendable {
     public var diagnostics: [RuleDiagnostic]
     public var exactChapterMatch: Bool
     public var verifiedContent: ChapterContentReport?
+    public var verifiedConfiguration: String?
 
     public init(book: Book, chapters: [BookChapter], diagnostics: [RuleDiagnostic] = [], exactChapterMatch: Bool, verifiedContent: ChapterContentReport? = nil) {
         self.book = book
@@ -349,6 +350,7 @@ public actor BookSourceSwitchService {
         }
         let chapter = result.chapters[readableIndex]
         let nextURL = result.chapters.dropFirst(readableIndex + 1).first(where: { !$0.isVolume })?.url
+        let configuration = source.chapterConfiguration
         let content = await contentLoader.loadContent(
             book: result.book, chapter: chapter, source: source,
             nextChapterURL: nextURL, maxPages: 20
@@ -356,6 +358,8 @@ public actor BookSourceSwitchService {
         guard !Task.isCancelled,
               !content.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !content.diagnostics.contains(where: { $0.severity == .error }) else { return nil }
+        guard configuration == source.chapterConfiguration else { return nil }
+        result.verifiedConfiguration = configuration
         result.verifiedContent = content
         result.diagnostics += content.diagnostics
         // Preparation is read-only. The caller commits chapters and shelf state

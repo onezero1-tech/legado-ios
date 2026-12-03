@@ -24,13 +24,19 @@ struct OtherSettingsView: View {
                     Text("书架").tag("bookshelf")
                     Text("发现").tag("explore")
                     Text("统计").tag("statistics")
-                    Text("设置").tag("settings")
+                    Text("我的").tag("settings")
                 }
                 Toggle("启动时更新书架", isOn: $autoRefresh)
                 Toggle("自动更新仅检查已读至最新章的书", isOn: $onlyUpdateRead).disabled(!autoRefresh)
                 Picker("默认书架排序", selection: $bookshelfSort) {
                     ForEach(BookshelfSort.allCases) { sort in Text(sort.title).tag(sort.rawValue) }
                 }
+            }
+            Section("书库") {
+                NavigationLink("本机书库备份") { LocalBackupView() }
+                NavigationLink("WebDAV 云备份") { WebDAVBackupView() }
+                NavigationLink("导入阅读备份") { AndroidLibraryImportView() }
+                NavigationLink("整书离线") { OfflineBooksView() }
             }
             Section("网络与存储") {
                 NavigationLink {
@@ -86,7 +92,7 @@ struct OtherSettingsView: View {
                 await WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache], modifiedSince: .distantPast)
                 URLCache.shared.removeAllCachedResponses()
             case .database:
-                let database = try LegadoDatabase(url: LegadoDatabase.defaultURL())
+                let database = try LegadoDatabase.shared()
                 try await database.compact()
             }
             DiagnosticLog.shared.record(category: "存储", message: "\(operation.rawValue)完成")
@@ -144,7 +150,7 @@ struct NetworkSettingsView: View {
                         Text($0 >= 1024 ? "\($0 / 1024) GB" : "\($0) MB").tag($0)
                     }
                 }
-                Stepper(settings.prefetchChapters == 0 ? "关闭章节预加载" : "预加载 \(settings.prefetchChapters) 章", value: $settings.prefetchChapters, in: 0...20)
+                Stepper(settings.prefetchChapters == 0 ? "已关闭自动预读" : "向后自动预读 \(settings.prefetchChapters) 章", value: $settings.prefetchChapters, in: 0...20)
                 Text("超出上限时清理最久未读取的章节；容量调整在保存时生效。")
                     .font(.footnote).foregroundStyle(.secondary)
             }

@@ -11,6 +11,7 @@ struct ReaderScrollView: UIViewRepresentable {
     let onNeedChapters: (Int) -> Void
     let onPositionChanged: (Int, Int) -> Void
     let onRetainChapters: (Set<Int>) -> Void
+    let onOpenComments: (Int) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -78,6 +79,7 @@ struct ReaderScrollView: UIViewRepresentable {
                 self.update(collection)
             }
             let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+            link.isPaused = true
             link.add(to: .main, forMode: .common)
             displayLink = link
             view = collection
@@ -85,39 +87,51 @@ struct ReaderScrollView: UIViewRepresentable {
         }
 
         func update(_ view: ReaderScrollCollectionView) {
-            guard !applying, view.bounds.width > 0, view.bounds.height > 0 else { return }
+            let config = parent.configuration
+            let shouldAnimate = config.isAutoReading && !config.isAutoReadPaused && !config.holdsDisplayedPage
+            if displayLink?.isPaused != !shouldAnimate {
+                displayLink?.isPaused = !shouldAnimate
+                if !shouldAnimate { lastTimestamp = 0 }
+            }
+            guard !config.holdsDisplayedPage, !applying, view.bounds.width > 0, view.bounds.height > 0 else { return }
             applying = true
             defer { applying = false }
-            let config = parent.configuration
+            let overlap = CGFloat(config.headerInset + config.footerInset) + CGFloat(config.fontSize * 2)
+            config.hardwareInput?.turn = { [weak view] direction in
+                guard let view else { return }
+                let bottom = max(0, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+                let stride = max(1, view.bounds.height - overlap)
+                let y = min(max(0, view.contentOffset.y + CGFloat(direction) * stride), bottom)
+                view.setContentOffset(CGPoint(x: 0, y: y), animated: true)
+            }
             if wasLoadingAhead, !parent.loadingAhead { requestedAhead = nil }
             if wasLoadingBehind, !parent.loadingBehind { requestedBehind = nil }
             wasLoadingAhead = parent.loadingAhead
             wasLoadingBehind = parent.loadingBehind
+            let backgroundChanged = view.backgroundColor != config.backgroundColor
             view.backgroundColor = config.backgroundColor
-            view.loadingLabel.textColor = config.foregroundColor.withAlphaComponent(0.6)
-            view.loadingLabel.text = parent.chapters.isEmpty ? "正在加载正文…"
-                : (parent.loadingAhead || parent.loadingBehind ? "正在加载后续章节…" : nil)
-            view.positionLoadingLabel()
+            view.isOpaque = config.backgroundColor != .clear
             let reset = revision != parent.resetID
             if reset {
                 revision = parent.resetID
                 restored = false
+                view.contentInset.bottom = 0
                 jumpKey = nil
                 requestedAhead = nil
                 requestedBehind = nil
                 lastPageKey = ""
-                chapterLayouts = [:]
             }
             let anchor = reset ? nil : captureAnchor()
-            let newStyleKey = config.scrollTypographyKey + "|\(view.bounds.width)"
+            let newStyleKey = config.scrollTypographyKey + "|\(config.media.revision)|\(view.bounds.width)"
             let styleChanged = styleKey != newStyleKey
+            let changedChapters = Set(parent.chapters.filter { chapterLayouts[$0.id]?.chapter != $0 }.map(\.id))
             let contentChanged = styleChanged || viewportHeight != view.bounds.height || parent.chapters.count != chapterLayouts.count
-                || parent.chapters.contains { chapterLayouts[$0.id]?.chapter != $0 }
-            if contentChanged || reset {
+                || !changedChapters.isEmpty
+            if contentChanged {
                 let oldIDs = blocks.map(\.id)
                 var layouts: [Int: ReaderScrollChapterLayout] = [:]
                 for chapter in parent.chapters {
-                    if !styleChanged, let cached = chapterLayouts[chapter.id], cached.chapter == chapter {
+                    if !styleChanged, !changedChapters.contains(chapter.id), let cached = chapterLayouts[chapter.id] {
                         layouts[chapter.id] = cached
                     } else {
                         layouts[chapter.id] = ReaderScrollChapterLayout(
@@ -156,6 +170,10 @@ struct ReaderScrollView: UIViewRepresentable {
                     }
                     view.layoutIfNeeded()
                 }
+                if view.contentInset.bottom > 0 {
+                    let beyondContent = max(view.bounds.maxY - geometry.size.height, 0)
+                    view.contentInset.bottom = min(view.contentInset.bottom, beyondContent)
+                }
                 #if DEBUG
                 if wasDecelerating, !insertions.isEmpty {
                     decelerationInsertions += 1
@@ -163,12 +181,17 @@ struct ReaderScrollView: UIViewRepresentable {
                     else { interruptedDecelerations += 1 }
                 }
                 #endif
+                reachedEnd = false
+            }
+            if styleChanged || backgroundChanged || !changedChapters.isEmpty {
                 for cell in view.visibleCells {
                     guard let cell = cell as? ReaderScrollCell,
                           let index = view.indexPath(for: cell)?.item, blocks.indices.contains(index) else { continue }
-                    cell.canvas.block = blocks[index]
+                    let block = blocks[index]
+                    if styleChanged || backgroundChanged || changedChapters.contains(block.id.chapter) {
+                        configure(cell, with: block)
+                    }
                 }
-                reachedEnd = false
             }
             if !restored, let chapter = chapterLayouts[parent.activeIndex] {
                 restored = true
@@ -188,8 +211,18 @@ struct ReaderScrollView: UIViewRepresentable {
 
         func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
             let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "text", for: indexPath) as! ReaderScrollCell
-            cell.canvas.block = blocks[indexPath.item]
+            configure(cell, with: blocks[indexPath.item])
             return cell
+        }
+
+        private func configure(_ cell: ReaderScrollCell, with block: ReaderScrollBlock) {
+            cell.configure(
+                block,
+                tint: parent.configuration.foregroundColor,
+                backgroundColor: parent.configuration.backgroundColor
+            ) { [weak self] index in
+                self?.parent.onOpenComments(index)
+            }
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -201,7 +234,6 @@ struct ReaderScrollView: UIViewRepresentable {
                 awaitingDecelerationOffset = nil
             }
             #endif
-            view?.positionLoadingLabel()
             scheduleReport()
         }
 
@@ -224,7 +256,7 @@ struct ReaderScrollView: UIViewRepresentable {
         }
 
         private func reportViewport() {
-            guard let view, restored, let anchor = captureAnchor(),
+            guard !parent.configuration.holdsDisplayedPage, let view, restored, let anchor = captureAnchor(),
                   let chapter = chapterLayouts[anchor.chapter] else { return }
             parent.onPositionChanged(anchor.chapter, anchor.position)
             let config = parent.configuration
@@ -292,7 +324,7 @@ struct ReaderScrollView: UIViewRepresentable {
             let lineY = chapter.manager.lineFragmentRect(forGlyphAt: safeGlyph, effectiveRange: nil).minY
             return Anchor(
                 chapter: chapter.chapter.id,
-                position: min(max(character - chapter.bodyStart, 0), chapter.chapter.content.utf16.count),
+                position: min(chapter.inline.sourceOffset(character - chapter.bodyStart), chapter.chapter.content.utf16.count),
                 inHeading: character < chapter.bodyStart,
                 screenY: layout.frames[row].minY + lineY - block.top - view.contentOffset.y
             )
@@ -301,7 +333,7 @@ struct ReaderScrollView: UIViewRepresentable {
         private func offset(for anchor: Anchor, blocks: [ReaderScrollBlock], frames: [CGRect]) -> CGFloat? {
             guard let chapter = blocks.first(where: { $0.chapter.chapter.id == anchor.chapter })?.chapter else { return nil }
             let character = anchor.inHeading ? 0 : ReaderPositionResolver.renderedLocation(
-                position: anchor.position, prefixLength: chapter.bodyStart, renderedLength: chapter.storage.length
+                position: chapter.inline.displayedOffset(anchor.position), prefixLength: chapter.bodyStart, renderedLength: chapter.storage.length
             )
             let glyph = chapter.manager.glyphIndexForCharacter(at: character)
             guard let row = blocks.firstIndex(where: {
@@ -314,10 +346,22 @@ struct ReaderScrollView: UIViewRepresentable {
         private func seek(chapter: Int, position: Int, includeHeading: Bool) {
             guard let view else { return }
             let layout = view.collectionViewLayout as! ReaderContinuousLayout
-            let anchor = Anchor(chapter: chapter, position: max(position, 0), inHeading: includeHeading, screenY: 0)
+            let top = includeHeading ? 0 : CGFloat(max(parent.configuration.paddingTop, 0))
+            let anchor = Anchor(chapter: chapter, position: max(position, 0), inHeading: includeHeading, screenY: top)
             guard let y = offset(for: anchor, blocks: blocks, frames: layout.frames) else { return }
-            let maximum = max(layout.collectionViewContentSize.height - view.bounds.height, 0)
-            view.setContentOffset(CGPoint(x: 0, y: min(max(y, 0), maximum)), animated: false)
+            // The following chapter may still be loading. Give the requested line
+            // room to reach the top until the actual content fills the viewport.
+            view.contentInset.bottom = max(y + view.bounds.height - layout.collectionViewContentSize.height, 0)
+            view.setContentOffset(CGPoint(x: 0, y: max(y, 0)), animated: false)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var view = touch.view
+            while let current = view {
+                if current is UIControl { return false }
+                view = current.superview
+            }
+            return true
         }
 
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
@@ -328,22 +372,24 @@ struct ReaderScrollView: UIViewRepresentable {
                 parent.configuration.onTapAction(0)
                 return
             }
+            if let layout = view.collectionViewLayout as? ReaderContinuousLayout, let row = layout.row(at: point.y),
+               blocks.indices.contains(row) {
+                let block = blocks[row]
+                let local = CGPoint(x: point.x - block.chapter.left, y: point.y - layout.frames[row].minY + block.top)
+                if parent.configuration.media.activate(at: local, manager: block.chapter.manager, container: block.chapter.container) { return }
+            }
             let x = point.x - view.bounds.minX, y = point.y - view.bounds.minY
             let column = min(max(Int(x / max(view.bounds.width / 3, 1)), 0), 2)
             let row = min(max(Int(y / max(view.bounds.height / 3, 1)), 0), 2)
             let index = row * 3 + column
             let actions = parent.configuration.clickActions
             let action = index == 4 ? 0 : (actions.indices.contains(index) ? actions[index] : 0)
-            if action == 1 || action == 2 {
-                parent.configuration.onTapAction(0)
-            } else if action != -1 {
-                parent.configuration.onTapAction(action)
-            }
+            if action != 1, action != 2, action != -1 { parent.configuration.onTapAction(action) }
         }
 
         @objc private func step(_ link: CADisplayLink) {
             defer { lastTimestamp = link.timestamp }
-            guard let view, lastTimestamp > 0, parent.configuration.isAutoReading,
+            guard !parent.configuration.holdsDisplayedPage, let view, lastTimestamp > 0, parent.configuration.isAutoReading,
                   !parent.configuration.isAutoReadPaused, !view.isDragging, !view.isDecelerating else { return }
             let elapsed = min(link.timestamp - lastTimestamp, 0.1)
             let maximum = max(view.contentSize.height - view.bounds.height, 0)
@@ -360,32 +406,17 @@ struct ReaderScrollView: UIViewRepresentable {
 @MainActor
 final class ReaderScrollCollectionView: UICollectionView {
     var viewportChanged: (() -> Void)?
-    let loadingLabel = UILabel()
     private var viewportSize = CGSize.zero
-
-    override init(frame: CGRect, collectionViewLayout layout: UICollectionViewLayout) {
-        super.init(frame: frame, collectionViewLayout: layout)
-        loadingLabel.font = .systemFont(ofSize: 12)
-        loadingLabel.textAlignment = .center
-        loadingLabel.isUserInteractionEnabled = false
-        addSubview(loadingLabel)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        positionLoadingLabel()
         if viewportSize != bounds.size {
             viewportSize = bounds.size
             viewportChanged?()
         }
     }
 
-    func positionLoadingLabel() {
-        loadingLabel.frame = CGRect(x: 0, y: bounds.maxY - 28, width: bounds.width, height: 24)
-        bringSubviewToFront(loadingLabel)
-    }
+
 }
 
 @MainActor
@@ -455,6 +486,9 @@ struct ReaderScrollBlock {
     let glyphRange: NSRange
     let top: CGFloat
     let height: CGFloat
+    var endsWithComments: Bool {
+        chapter.chapter.hasComments && NSMaxRange(glyphRange) == chapter.manager.numberOfGlyphs
+    }
     var id: ID { .init(chapter: chapter.chapter.id, firstGlyph: glyphRange.location) }
 }
 
@@ -464,8 +498,10 @@ final class ReaderScrollChapterLayout {
     let storage: NSTextStorage
     let manager = NSLayoutManager()
     let container: NSTextContainer
+    let inline: ChapterInlineMedia
     let bodyStart: Int
     let left: CGFloat
+    static let commentsHeight: CGFloat = 44
     private var fragments: [(range: NSRange, top: CGFloat, height: CGFloat)] = []
     var blocks: [ReaderScrollBlock] {
         fragments.map { .init(chapter: self, glyphRange: $0.range, top: $0.top, height: $0.height) }
@@ -484,7 +520,9 @@ final class ReaderScrollChapterLayout {
         }
         bodyStart = attributed.length
         let body = chapter.error.map { "本章加载失败\n\n\($0)\n\n轻点打开阅读菜单。\n" } ?? (chapter.content.isEmpty ? "本章暂无正文\n" : chapter.content)
-        attributed.append(NSAttributedString(string: body, attributes: typography.bodyAttributes))
+        inline = configuration.media.document(body, chapter: chapter.id)
+        attributed.append(configuration.media.render(body, inline: inline, attributes: typography.bodyAttributes,
+                                                      width: textWidth, chapter: chapter.id))
         storage = NSTextStorage(attributedString: attributed)
         storage.addLayoutManager(manager)
         manager.addTextContainer(container)
@@ -501,33 +539,103 @@ final class ReaderScrollChapterLayout {
             }
         }
         let bottom = manager.usedRect(for: container).maxY + CGFloat(configuration.fontSize * 1.4)
+            + (chapter.hasComments ? Self.commentsHeight : 0)
         fragments.append((NSRange(location: startGlyph, length: count - startGlyph), top, max(bottom - top, 1)))
     }
 }
 
 @MainActor
 private final class ReaderScrollCell: UICollectionViewCell {
-    let canvas = ReaderScrollCanvas()
+    private let canvas = ReaderScrollCanvas()
+    private let comments = UIButton(type: .system)
+    private var onOpenComments: ((Int) -> Void)?
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         contentView.backgroundColor = .clear
         contentView.addSubview(canvas)
+        var config = UIButton.Configuration.plain()
+        config.title = "本章评论"
+        config.image = UIImage(systemName: "text.bubble")
+        config.imagePadding = 6
+        comments.configuration = config
+        comments.accessibilityIdentifier = "reader.chapterEndComments"
+        comments.addTarget(self, action: #selector(openComments), for: .touchUpInside)
+        contentView.addSubview(comments)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    override func layoutSubviews() { super.layoutSubviews(); canvas.frame = contentView.bounds }
-    override func prepareForReuse() { super.prepareForReuse(); canvas.block = nil }
+    func configure(_ block: ReaderScrollBlock, tint: UIColor, backgroundColor: UIColor, onOpenComments: @escaping (Int) -> Void) {
+        let isOpaque = backgroundColor != .clear
+        if self.backgroundColor != backgroundColor {
+            self.backgroundColor = backgroundColor
+            self.isOpaque = isOpaque
+            contentView.backgroundColor = backgroundColor
+            contentView.isOpaque = isOpaque
+        }
+        canvas.update(block: block, backgroundColor: backgroundColor)
+        self.onOpenComments = onOpenComments
+        let shouldHideComments = !block.endsWithComments
+        let commentsChanged = comments.isHidden != shouldHideComments
+        comments.isHidden = shouldHideComments
+        comments.accessibilityValue = block.chapter.chapter.title
+        comments.tintColor = tint
+        if commentsChanged { setNeedsLayout() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let height = comments.isHidden ? 0 : ReaderScrollChapterLayout.commentsHeight
+        let (buttonRect, textRect) = contentView.bounds.divided(atDistance: height, from: .maxYEdge)
+        comments.frame = buttonRect
+        canvas.frame = textRect
+    }
+
+    @objc private func openComments() {
+        if let block = canvas.block, block.endsWithComments { onOpenComments?(block.chapter.chapter.id) }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        canvas.block = nil
+        onOpenComments = nil
+        comments.isHidden = true
+    }
 }
 
 @MainActor
 private final class ReaderScrollCanvas: UIView {
     var block: ReaderScrollBlock? {
         didSet {
+            guard !Self.blocksMatch(oldValue, block) else { return }
             if let block {
                 let range = block.chapter.manager.characterRange(forGlyphRange: block.glyphRange, actualGlyphRange: nil)
                 accessibilityLabel = block.chapter.storage.attributedSubstring(from: range).string
             } else { accessibilityLabel = nil }
             setNeedsDisplay()
+        }
+    }
+
+    func update(block newBlock: ReaderScrollBlock, backgroundColor newBackground: UIColor) {
+        let backgroundChanged = backgroundColor != newBackground
+        if backgroundChanged {
+            backgroundColor = newBackground
+            isOpaque = newBackground != .clear
+        }
+        let blockChanged = !Self.blocksMatch(block, newBlock)
+        if blockChanged {
+            block = newBlock
+        } else if backgroundChanged {
+            setNeedsDisplay()
+        }
+    }
+
+    private static func blocksMatch(_ lhs: ReaderScrollBlock?, _ rhs: ReaderScrollBlock?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case let (l?, r?):
+            return l.chapter === r.chapter && l.glyphRange == r.glyphRange && l.top == r.top && l.height == r.height
+        default: return false
         }
     }
     override init(frame: CGRect) {
@@ -549,11 +657,21 @@ private final class ReaderScrollCanvas: UIView {
 
 @MainActor
 struct ReaderTypography {
+    static let defaultTitleBottomSpacing = 16.0
+    private static var lastStyle: (key: String, value: Self)?
     let bodyAttributes: [NSAttributedString.Key: Any]
     let headingAttributes: [NSAttributedString.Key: Any]
 
     init(configuration c: ReaderTextView) {
-        let font = ReaderFontStore.resolvedFont(at: c.fontPath, size: CGFloat(c.fontSize), weight: c.fontWeight)
+        let key = c.scrollTypographyKey
+        if let cached = Self.lastStyle, cached.key == key {
+            self = cached.value
+            return
+        }
+        let weight: UIFont.Weight = switch c.fontWeight { case 1: .bold; case 2: .light; default: .regular }
+        let font = ReaderFontStore.font(at: c.fontPath, size: CGFloat(c.fontSize), weight: c.fontWeight)
+            ?? (c.fontWeight == 0 ? (UIFont(name: "STSongti-SC-Regular", size: CGFloat(c.fontSize))
+                ?? UIFont.systemFont(ofSize: CGFloat(c.fontSize))) : UIFont.systemFont(ofSize: CGFloat(c.fontSize), weight: weight))
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = CGFloat(c.lineSpacing)
         paragraph.paragraphSpacing = CGFloat(c.paragraphSpacing)
@@ -572,17 +690,19 @@ struct ReaderTypography {
             body[.underlineColor] = c.foregroundColor
         }
         bodyAttributes = body
-        let headingFont = ReaderFontStore.resolvedFont(at: c.fontPath, size: CGFloat(max(5, c.fontSize + c.titleSize)), weight: 1)
+        let headingFont = ReaderFontStore.font(at: c.fontPath, size: CGFloat(max(5, c.fontSize + c.titleSize)), weight: c.fontWeight)
+            ?? UIFont.systemFont(ofSize: CGFloat(max(5, c.fontSize + c.titleSize)), weight: weight)
         let heading = NSMutableParagraphStyle()
         heading.alignment = c.titleMode == 1 ? .center : .left
         heading.paragraphSpacingBefore = CGFloat(c.titleTopSpacing)
         heading.paragraphSpacing = CGFloat(c.titleBottomSpacing)
         headingAttributes = [.font: headingFont, .foregroundColor: c.foregroundColor, .paragraphStyle: heading]
+        Self.lastStyle = (key, self)
     }
 }
 
 extension ReaderTextView {
     var scrollTypographyKey: String {
-        "\(fontSize)|\(fontPath)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(fullJustify)|\(foregroundColor.hash)"
+        "\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(fullJustify)|\(foregroundColor.hash)"
     }
 }

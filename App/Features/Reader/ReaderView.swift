@@ -4,7 +4,8 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct ReaderView: View {
-    private var usesEPUBLayout = true
+    @AppStorage(EPUBReadingMode.preferenceKey) private var defaultEPUBMode = EPUBReadingMode.original
+    @State private var sessionEPUBMode: EPUBReadingMode?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -14,62 +15,88 @@ struct ReaderView: View {
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @EnvironmentObject private var activity: ReadingActivityModel
     @StateObject private var model: ReaderViewModel
+    private var onFinish: (@MainActor (ReaderViewModel) -> Void)?
     private var book: Book { model.book }
     @State private var sourceSwitchBook: Book?
     @StateObject private var speech = ReaderSpeechController()
+    private enum ReaderSheet: String, Identifiable {
+        case bookmarks, autoRead, appearance, search, settings, clickActions, editor, purification, cloudProgress
+        var id: Self { self }
+    }
+
+    private enum PendingSheetTransition {
+        case sheet(ReaderSheet)
+        case tableOfContents
+        case readerMenu
+    }
+
+    @State private var activeSheet: ReaderSheet?
+    @State private var pendingSheetTransition: PendingSheetTransition?
     @State private var showsTableOfContents = false
-    @State private var showsBookmarks = false
+    @State private var readerSessionActive = false
+    private var palette = ReadingPalettePreference()
+    @AppStorage("readerVolumePaging") private var volumePaging = false
+    @StateObject private var hardwareInput = ReaderPageInput()
+    @StateObject private var inlineImages = ReaderMediaLibrary()
+    @StateObject private var interaction = SourceInteractionSession()
+    @State private var cardAction: Task<Void, Never>?
+    @State private var chapterCommentsTarget: ReaderChapterCommentsTarget?
     @State private var illustrationChapter: BookChapter?
-    @State private var showsAutoReadControls = false
-    @State private var showsStyleControls = false
     @State private var isAutoReading = false
     @State private var showsReaderMenu = false
     @State private var followsSystemBrightness = true
-    @State private var readerBrightness = Double(UIScreen.main.brightness)
-    @State private var batteryLevel = UIDevice.current.batteryLevel
-    @State private var batteryState = UIDevice.current.batteryState
-    @State private var brightnessBeforeReading = Double(UIScreen.main.brightness)
-    @State private var tocSearch = ""
+    @State private var readerBrightness = 0.5
+    @State private var brightnessBeforeReading = 0.5
     @State private var tocDescending = false
-    @State private var showsContentSearch = false
-    @State private var showsReplaceRules = false
-    @State private var showsReaderSettings = false
-    @State private var showsMoreAppearance = false
-    @State private var showsCacheManagement = false
-    @State private var showsClickActionSettings = false
-    @State private var showsContentEditor = false
+    @State private var collapsedEPUBEntries: Set<Int> = []
     @State private var editedContent = ""
     @State private var contentEditError: String?
     @State private var readerSettingSaveError: String?
     @State private var backgroundImage: UIImage?
     @State private var backgroundError: String?
     @State private var showsBackgroundPicker = false
-    @State private var showsFontImporter = false
+    @State private var isInstallingFont = false
     @State private var fontError: String?
     @State private var readerJumpPosition: Int?
+    @AppStorage("webdavReadingProgress") private var syncReadingProgress = false
+    @StateObject private var cloud = ReaderProgressSync()
+    @State private var cloudLifecycle = ReaderProgressSyncLifecycle()
+    @State private var checkedCloudBook: String?
+    @State private var returnPoint: (chapter: BookChapter, position: Int)?
     @State private var contentSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
+    @State private var readerViewport = CGSize.zero
+    @State private var speechPageRanges: [NSRange] = []
     @State private var speechPageIndex = 0
+    @State private var pendingPageSpeechPosition: Int?
     @State private var currentPage = 1
     @State private var totalPages = 1
     @State private var readerRenderRevision = 0
     @State private var isWaitingForNextChapter = false
     @State private var isWaitingForPreviousChapter = false
     @State private var httpTTSEngines: [HttpTTS] = []
-    @State private var resumesSpeechAfterChapterLoad = false
+    @State private var hasLoadedSpeechEngines = false
+    @State private var offlineInstallation = OfflineSpeechSynthesizer.InstallationState.checking
+    @State private var startsSpeechFromEPUB = false
+    @State private var speechChapterLoad: (generation: Int, task: Task<Void, Never>)?
+    @State private var pendingEPUBProgression: Double?
     @State private var speechTimerTask: Task<Void, Never>?
     @State private var progressSaveTask: Task<Void, Never>?
     @State private var progressSaveGeneration = 0
     @State private var speechStartGeneration = 0
     @State private var speechTimerRemaining = 0
+    @State private var speechChaptersRemaining = 0
     @State private var isSavingBookmark = false
+    @State private var bookmarksToRemove: [Bookmark]?
+    @State private var expandsTitleStyle = false
+    @State private var expandsPageMargins = false
+    @State private var expandsHeaderFooter = false
     @ScaledMetric(relativeTo: .body) private var toolbarIconSize = 21
     @AppStorage("textSize") private var fontSize = 20.0
-    @AppStorage("letterSpacing") private var letterSpacing = 0.0
-    @AppStorage("lineSpacingExtra") private var lineSpacing = 8.0
-    @AppStorage("readerQidianLayoutVersion") private var defaultLayoutVersion = 0
-    @AppStorage("paragraphSpacing") private var paragraphSpacing = 10.0
+    @AppStorage("letterSpacing") private var letterSpacing = 0.1
+    @AppStorage("lineSpacingExtra") private var lineSpacing = 12.0
+    @AppStorage("paragraphSpacing") private var paragraphSpacing = 2.0
     @AppStorage("paragraphIndent") private var paragraphIndent = "　　"
     @AppStorage("paddingLeft") private var paddingLeft = 16.0
     @AppStorage("paddingRight") private var paddingRight = 16.0
@@ -77,47 +104,49 @@ struct ReaderView: View {
     @AppStorage("paddingBottom") private var paddingBottom = 6.0
     @AppStorage("textBold") private var fontWeight = 0
     @AppStorage("textFont") private var fontPath = ""
+    @AppStorage("readerFontRevision") private var fontRevision = 0
     @AppStorage("titleMode") private var titleMode = 0
-    @AppStorage("titleSize") private var titleSize = 6.0
+    @AppStorage("titleSize") private var titleSize = 0.0
     @AppStorage("titleTopSpacing") private var titleTopSpacing = 0.0
-    @AppStorage("titleBottomSpacing") private var titleBottomSpacing = 32.0
+    @AppStorage("titleBottomSpacing") private var titleBottomSpacing = ReaderTypography.defaultTitleBottomSpacing
     @AppStorage("underlineMode") private var underlineMode = 0
-    @AppStorage("headerPaddingBottom") private var headerPaddingBottom = 10.0
-    @AppStorage("headerPaddingLeft") private var headerPaddingLeft = 20.0
-    @AppStorage("headerPaddingRight") private var headerPaddingRight = 20.0
+    @AppStorage("headerPaddingBottom") private var headerPaddingBottom = 0.0
+    @AppStorage("headerPaddingLeft") private var headerPaddingLeft = 16.0
+    @AppStorage("headerPaddingRight") private var headerPaddingRight = 16.0
     @AppStorage("headerPaddingTop") private var headerPaddingTop = 0.0
     @AppStorage("footerPaddingBottom") private var footerPaddingBottom = 6.0
-    @AppStorage("footerPaddingLeft") private var footerPaddingLeft = 20.0
-    @AppStorage("footerPaddingRight") private var footerPaddingRight = 20.0
+    @AppStorage("footerPaddingLeft") private var footerPaddingLeft = 16.0
+    @AppStorage("footerPaddingRight") private var footerPaddingRight = 16.0
     @AppStorage("footerPaddingTop") private var footerPaddingTop = 6.0
     @AppStorage("showHeaderLine") private var showHeaderLine = false
-    @AppStorage("showFooterLine") private var showFooterLine = false
-    @AppStorage("tipHeaderLeft") private var tipHeaderLeft = 1
+    @AppStorage("showFooterLine") private var showFooterLine = true
+    @AppStorage("tipHeaderLeft") private var tipHeaderLeft = 2
     @AppStorage("tipHeaderMiddle") private var tipHeaderMiddle = 0
-    @AppStorage("tipHeaderRight") private var tipHeaderRight = 0
-    @AppStorage("tipFooterLeft") private var tipFooterLeft = 6
+    @AppStorage("tipHeaderRight") private var tipHeaderRight = 3
+    @AppStorage("tipFooterLeft") private var tipFooterLeft = 1
     @AppStorage("tipFooterMiddle") private var tipFooterMiddle = 0
-    @AppStorage("tipFooterRight") private var tipFooterRight = 8
+    @AppStorage("tipFooterRight") private var tipFooterRight = 6
     @AppStorage("headerMode") private var headerMode = 0
     @AppStorage("footerMode") private var footerMode = 0
-    @AppStorage("readerTheme") private var theme = "wechat"
-    @AppStorage("readerPreviousDayTheme") private var previousDayTheme = "wechat"
     @AppStorage("autoReadSpeed") private var autoReadSpeed = 10
     @AppStorage("ttsFollowSys") private var ttsFollowSystem = true
     @AppStorage("ttsSpeechRate") private var ttsSpeechRate = 5
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
+    @AppStorage("edgeTtsVoice") private var edgeSpeechVoice = EdgeSpeechVoice.xiaoxiao
     @AppStorage("systemTtsVoice") private var systemTTSVoice = ""
     @AppStorage("readAloudByPage") private var readAloudByPage = false
     @AppStorage("streamReadAloudAudio") private var streamReadAloudAudio = true
     @AppStorage("readAloudWakeLock") private var readAloudWakeLock = false
     @AppStorage("ignoreAudioFocus") private var ignoreAudioFocus = false
     @AppStorage("pauseReadAloudWhilePhoneCalls") private var pauseReadAloudWhilePhoneCalls = false
+    @AppStorage("ttsResumeAfterInterruption") private var ttsResumeAfterInterruption = true
     @AppStorage("mediaButtonPerNext") private var mediaButtonPerNext = false
     @AppStorage("ttsTimer") private var ttsTimer = 0
+    @AppStorage("ttsChapterTimer") private var ttsChapterTimer = 0
     @AppStorage("readerFullJustify") private var fullJustify = true
     @AppStorage("readerKeepScreenOn") private var keepScreenOn = false
     @AppStorage("readerHideHomeIndicator") private var hideHomeIndicator = false
-    @AppStorage("readerHideStatusBar") private var hideStatusBar = true
+    @AppStorage("readerHideStatusBar") private var hideStatusBar = false
     @AppStorage("readerShowBrightness") private var showBrightness = true
     @AppStorage("readerBrightness") private var storedReaderBrightness = 0.0
     @AppStorage("readerUseBackgroundImage") private var useBackgroundImage = false
@@ -125,17 +154,27 @@ struct ReaderView: View {
     @AppStorage("enableReadRecord") private var enableReadRecord = true
     @State private var pageAnimation: Int
     @AppStorage("screenOrientation") private var screenOrientation = "0"
-    @AppStorage("clickActionTopLeft") private var clickActionTL = 0
-    @AppStorage("clickActionTopCenter") private var clickActionTC = 0
-    @AppStorage("clickActionTopRight") private var clickActionTR = 0
-    @AppStorage("clickActionMiddleLeft") private var clickActionML = 0
-    @AppStorage("clickActionMiddleRight") private var clickActionMR = 0
-    @AppStorage("clickActionBottomLeft") private var clickActionBL = 0
-    @AppStorage("clickActionBottomCenter") private var clickActionBC = 0
-    @AppStorage("clickActionBottomRight") private var clickActionBR = 0
+    @AppStorage("clickActionTopLeft") private var clickActionTL = 2
+    @AppStorage("clickActionTopCenter") private var clickActionTC = 2
+    @AppStorage("clickActionTopRight") private var clickActionTR = 1
+    @AppStorage("clickActionMiddleLeft") private var clickActionML = 2
+    @AppStorage("clickActionMiddleRight") private var clickActionMR = 1
+    @AppStorage("clickActionBottomLeft") private var clickActionBL = 2
+    @AppStorage("clickActionBottomCenter") private var clickActionBC = 1
+    @AppStorage("clickActionBottomRight") private var clickActionBR = 1
 
 
-    init(book: Book, chapters: [BookChapter], initialIndex: Int, source: BookSource) {
+    init(prepared model: ReaderViewModel, onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
+        _pageAnimation = State(initialValue: model.book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
+            ?? Self.globalPageAnimation())
+        _readerPosition = State(initialValue: min(model.requestedPosition, max(0, model.content.utf16.count - 1)))
+        _model = StateObject(wrappedValue: model)
+    }
+
+    init(book: Book, chapters: [BookChapter], initialIndex: Int, source: BookSource,
+         onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         _model = StateObject(wrappedValue: ReaderViewModel(
@@ -146,8 +185,12 @@ struct ReaderView: View {
         ))
     }
 
-    init(book: Book, chapters: [BookChapter], initialIndex: Int, usesEPUBLayout: Bool = true) {
-        self.usesEPUBLayout = usesEPUBLayout
+    init(textSearchBook book: Book, chapters: [BookChapter]) {
+        self.init(book: book, chapters: chapters, initialIndex: book.durChapterIndex)
+        _sessionEPUBMode = State(initialValue: .text)
+    }
+
+    init(book: Book, chapters: [BookChapter], initialIndex: Int) {
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         _model = StateObject(wrappedValue: ReaderViewModel(
@@ -157,7 +200,9 @@ struct ReaderView: View {
         ))
     }
 
-    init(demoBook book: Book, chapters: [BookChapter], initialIndex: Int, content: String) {
+    init(demoBook book: Book, chapters: [BookChapter], initialIndex: Int, content: String,
+         onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         var readerChapters = chapters
         var readerInitialIndex = initialIndex
         var readerContent = content
@@ -191,31 +236,6 @@ struct ReaderView: View {
                 initialIndex: 0, source: source, cache: ChapterContentCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent(session))))
             return
         }
-        if arguments.contains("-uiPagedBoundaryRegression") {
-            var testBook = book
-            let source = BookSource(bookSourceUrl: "https://paged-regression.invalid", bookSourceName: "分页测试")
-            testBook.origin = source.id
-            let cache = ChapterContentCache(directory: FileManager.default.temporaryDirectory
-                .appendingPathComponent("paged-ui-\(UUID().uuidString)"))
-            _model = StateObject(wrappedValue: ReaderViewModel(book: testBook, chapters: readerChapters,
-                initialIndex: readerInitialIndex, source: source,
-                service: ReaderPagedBoundaryTestLoader(failFirst: arguments.contains("-uiPagedBoundaryFailure")),
-                cache: cache, prefetchLimit: 0))
-            return
-        }
-        if arguments.contains("-uiCacheRegression") {
-            readerChapters = (0..<1200).map {
-                BookChapter(url: "demo://cache/\($0)", title: "第\($0 + 1)章 · 缓存验证", bookUrl: book.bookUrl, index: $0)
-            }
-            var cacheBook = book
-            cacheBook.name = "缓存滚动验证"
-            let source = BookSource(bookSourceUrl: "https://cache-regression.invalid", bookSourceName: "缓存测试")
-            cacheBook.origin = source.id
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cache-ui-\(UUID().uuidString)")
-            _model = StateObject(wrappedValue: ReaderViewModel(book: cacheBook, chapters: readerChapters,
-                initialIndex: 369, source: source, service: ReaderCacheTestLoader(), cache: .init(directory: directory)))
-            return
-        }
         if arguments.contains("-uiReaderFailure") {
             _model = StateObject(wrappedValue: ReaderViewModel(
                 book: book, chapters: readerChapters, initialIndex: readerInitialIndex,
@@ -234,161 +254,412 @@ struct ReaderView: View {
     }
 
 
+    private var isLocalEPUB: Bool {
+        book.origin == "local" && URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub"
+    }
+
     var body: some View {
-        if usesEPUBLayout, book.origin == "local", URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub" {
-            EPUBReaderView(book: book, chapters: model.chapters, initialIndex: model.currentIndex)
+        if isLocalEPUB, (sessionEPUBMode ?? defaultEPUBMode) == .original {
+            EPUBReaderView(book: book, chapters: model.chapters, initialIndex: model.currentIndex,
+                           restoresSavedLocation: sessionEPUBMode == nil) { chapterIndex, progression, autoStartSpeech in
+                pendingEPUBProgression = progression
+                startsSpeechFromEPUB = autoStartSpeech
+                if autoStartSpeech { speechChaptersRemaining = ttsChapterTimer }
+                model.select(index: chapterIndex)
+                sessionEPUBMode = .text
+            }
         } else {
             textReaderBody
         }
     }
 
     private var textReaderBody: some View {
+        readerStagedModals
+            .overlay(alignment: .bottomTrailing) {
+                if let point = returnPoint, !showsReaderMenu {
+                    HStack(spacing: 6) {
+                        Button {
+                            let urlMatch = model.chapters.firstIndex { $0.url == point.chapter.url && !$0.isVolume }
+                            var original = BookProgress(book: book)
+                            original.durChapterIndex = point.chapter.index
+                            original.durChapterTitle = point.chapter.title
+                            let index = urlMatch ?? original.destination(in: model.chapters)?.index
+                            returnPoint = nil
+                            if let index { navigate(to: index, position: point.position, remembering: false) }
+                            else { readerSettingSaveError = "目录已变化，找不到跳转前的章节。" }
+                        } label: { Label("回到\(point.chapter.title)", systemImage: "arrow.uturn.backward").lineLimit(1) }
+                        .accessibilityIdentifier("reader.returnToPosition")
+                        Button { returnPoint = nil } label: { Image(systemName: "xmark") }
+                            .accessibilityLabel("关闭返回提示")
+                    }
+                    .font(.footnote).padding(10).background(.regularMaterial, in: Capsule()).padding()
+                }
+            }
+            .overlay(alignment: .top) {
+                if usesCloudProgress, cloud.conflict != nil, activeSheet == nil, !showsReaderMenu {
+                    Button("查看云端阅读位置") { activeSheet = .cloudProgress }
+                        .font(.footnote).padding(10).background(.regularMaterial, in: Capsule())
+                }
+            }
+            .background { readerLoadingTasks.readerStageBoundary() }
+            .background { readerObservers.readerStageBoundary() }
+            .background { readerHardwareOverlay }
+            .sourceInteraction(interaction, source: model.imageSource)
+            .task(id: MediaWindow(source: model.imageSource.id, book: book.id, chapters: mediaChapters)) {
+                await inlineImages.prepare(mediaChapters, directory: model.chapters, book: model.book, source: model.imageSource)
+            }
+            .onDisappear { cardAction?.cancel() }
+            .readerStageBoundary()
+    }
+
+    private var readerStagedCanvas: some View {
         readerCanvas
-        .preferredColorScheme(resolvedStyle.id == "night" ? .dark : .light)
-        .readingTabBarHidden()
-        .navigationBarBackButtonHidden(true)
-        .background {
-            ReaderInteractivePopEnabler()
-                .frame(width: 0, height: 0)
-        }
-        .statusBarHidden(hideStatusBar)
-        .readingHomeIndicatorHidden(hideHomeIndicator)
-        .overlay(alignment: .top) {
-            if showsReaderMenu {
-                readerTopChrome
-                    .transition(.move(edge: .top).combined(with: .opacity))
+            .readerStageBoundary()
+            .modifier(ReaderSystemChromeStage(
+                colorScheme: palette.linked ? nil : (resolvedStyle.id == "night" ? .dark : .light),
+                hidesStatusBar: hideStatusBar,
+                hidesHomeIndicator: hideHomeIndicator
+            ))
+    }
+
+    private var readerStagedChrome: some View {
+        readerStagedCanvas
+            .modifier(ReaderOverlayChromeStage(
+                showsMenu: showsReaderMenu,
+                settingErrorPresented: readerSettingErrorPresented(inSettings: false),
+                settingErrorMessage: readerSettingSaveError ?? "",
+                clearSettingError: { readerSettingSaveError = nil },
+                topChrome: { readerTopChrome },
+                bottomChrome: { readerBottomChrome }
+            ))
+            .onAppear(perform: beginReaderSessionIfNeeded)
+            .onDisappear(perform: endReaderSessionIfNeeded)
+            .readerStageBoundary()
+    }
+
+    private var readerStagedModals: some View {
+        readerStagedChrome
+            .sheet(item: $activeSheet, onDismiss: performPendingSheetTransition) { sheet in
+                readerSheetContent(for: sheet)
             }
+            .fullScreenCover(isPresented: $showsTableOfContents) { tableOfContents }
+            .sheet(item: $chapterCommentsTarget) { target in
+                ReaderChapterCommentsView(target: target)
+                    .id(target.id)
+            }
+            .sheet(item: $illustrationChapter) { chapter in
+                EPUBIllustrationsView(book: book, chapter: chapter)
+            }
+            .sheet(item: $sourceSwitchBook) { currentBook in
+                readerSourceSwitchSheet(for: currentBook)
+            }
+            .readerStageBoundary()
+            .alert("移除本页的 \(bookmarksToRemove?.count ?? 0) 个书签？", isPresented: Binding(
+                get: { bookmarksToRemove != nil },
+                set: { if !$0 { bookmarksToRemove = nil } }
+            ), presenting: bookmarksToRemove) { bookmarks in
+                Button("移除这些书签", role: .destructive) { removeBookmarks(bookmarks) }
+                Button("取消", role: .cancel) {}
+            }
+            .alert("朗读失败", isPresented: Binding(
+                get: {
+                    speech.errorMessage != nil && activeSheet == nil && !showsTableOfContents &&
+                        chapterCommentsTarget == nil && illustrationChapter == nil && sourceSwitchBook == nil &&
+                        bookmarksToRemove == nil
+                },
+                set: { if !$0 { speech.clearError() } }
+            ), presenting: speech.errorMessage) { _ in
+                Button("好", role: .cancel) {}
+            } message: { error in
+                Text(error)
+            }
+    }
+
+    @ViewBuilder
+    private func readerSheetContent(for sheet: ReaderSheet) -> some View {
+        switch sheet {
+        case .bookmarks: bookmarksSheet
+        case .autoRead: autoReadControls
+        case .appearance: styleControls
+        case .cloudProgress: cloudProgressSheet
+        case .purification: purificationSheet
+        case .search: contentSearchSheet
+        case .settings: readerSettings
+        case .clickActions: clickActionSettings
+        case .editor: contentEditor
         }
-        .overlay(alignment: .bottom) {
-            if !showsReaderMenu, pageAnimation != 3 {
-                if model.showsPagedChapterLoading {
-                    HStack(spacing: 8) { ProgressView(); Text("正在准备章节…").font(.caption) }
-                        .padding(10).background(.regularMaterial, in: Capsule())
-                        .padding(.bottom, 40).accessibilityIdentifier("reader.chapterPreparing")
-                } else if let error = model.pagedChapterError {
-                    Text("章节未加载：\(error)。请再次滑动重试。")
-                        .font(.caption).padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-                        .padding(.horizontal, 20).padding(.bottom, 40)
-                        .accessibilityIdentifier("reader.chapterTurnError")
+    }
+
+    private func readerSourceSwitchSheet(for currentBook: Book) -> some View {
+        ReadingNavigationStack {
+            SourceSwitchView(book: currentBook, sources: sourceLibrary.sources) { report, source in
+                await progressSaveTask?.value
+                if library.contains(book) {
+                    guard await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: report) else { return false }
                 }
-            }
-        }
-        .animation(.easeOut(duration: 0.22), value: showsReaderMenu)
-        .alert("阅读设置未保存", isPresented: readerSettingErrorPresented(inSettings: false)) {
-            Button("好", role: .cancel) { readerSettingSaveError = nil }
-        } message: { Text(readerSettingSaveError ?? "") }
-        .onAppear { handleReaderAppear() }
-        .onDisappear { handleReaderDisappear() }
-        .overlay(alignment: .bottom) {
-            if showsReaderMenu {
-                readerBottomChrome
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .sheet(isPresented: $showsTableOfContents) { tableOfContents }
-        .sheet(isPresented: $showsBookmarks) { bookmarksSheet }
-        .sheet(item: $illustrationChapter) { chapter in
-            EPUBIllustrationsView(book: book, chapter: chapter)
-        }
-        .sheet(isPresented: $showsAutoReadControls) { autoReadControls }
-        .sheet(isPresented: $showsStyleControls) { styleControls }
-        .sheet(isPresented: $showsContentSearch) { contentSearchSheet }
-        .sheet(item: $sourceSwitchBook) { currentBook in
-            ReadingNavigationStack {
-                SourceSwitchView(book: currentBook, sources: sourceLibrary.sources) { report, source in
-                    await applySourceSwitchReport(report, source: source)
+                if enableReadRecord {
+                    await activity.endReading(book)
+                } else {
+                    activity.cancelReading(book)
                 }
-            }
-        }
-        .sheet(isPresented: $showsReplaceRules) {
-            ReadingNavigationStack { ReplaceRuleManagementView() }
-        }
-        .sheet(isPresented: $showsReaderSettings, onDismiss: { showsMoreAppearance = false }) { readerSettings }
-        .sheet(isPresented: $showsClickActionSettings) { clickActionSettings }
-        .sheet(isPresented: $showsContentEditor) { contentEditor }
-        .task(id: model.chapterLoadGeneration) {
-            await handleChapterLoad()
-        }
-        .task(id: continuousReadingTaskKey) {
-            await prepareContinuousReadingIfNeeded()
-        }
-        .onAppear { updateIdleTimer() }
-        .onChange(of: keepScreenOn) { _ in
-            updateIdleTimer()
-        }
-        .onChange(of: adjacentReadiness) { _ in
-            if model.isContinuationWindowReady, isWaitingForNextChapter {
-                isWaitingForNextChapter = false
+                returnPoint = nil
+                checkedCloudBook = nil
+                cloud.reset()
+                model.applySourceSwitch(report, source: source)
+                readerPosition = report.book.durChapterPos
+                readerJumpPosition = nil
+                readerPageRanges = []
                 readerRenderRevision &+= 1
-            }
-            if model.isPreviousWindowReady, isWaitingForPreviousChapter {
-                advanceToPreparedPreviousChapter()
-            }
-        }
-        .onChange(of: isAutoReading) { _ in
-            updateIdleTimer()
-        }
-        .onChange(of: speech.isSpeaking) { _ in
-            updateIdleTimer()
-        }
-        .onChange(of: speech.completionCount) { _ in
-            if readAloudByPage {
-                continueSpeechToNextPage()
-            } else {
-                continueSpeechToNextChapter()
+                if enableReadRecord { activity.beginReading(report.book) }
+                return true
             }
         }
-        .onChange(of: speech.currentSegmentIndex) { index in
-            guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
-            readerJumpPosition = nil
-            DispatchQueue.main.async { readerJumpPosition = model.paragraphs[index].id }
+    }
+
+    @ViewBuilder
+    private var readerHardwareOverlay: some View {
+        if volumePaging && readerSessionActive && scenePhase == .active && !pausesAutoReading &&
+            !speech.isSpeaking && !speech.isPaused && !model.hasImageContent && sourceSwitchBook == nil &&
+            !interaction.isPresenting && !waitingForChapter {
+            ReaderVolumeInput(input: hardwareInput).frame(width: 1, height: 1)
         }
-        .onChange(of: readAloudByPage) { _ in
-            restartSpeechAfterReaderLayoutChange()
+    }
+
+    private func beginReaderSessionIfNeeded() {
+        guard !readerSessionActive else { return }
+        readerSessionActive = true
+        if enableReadRecord { activity.beginReading(book) }
+        speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
+        speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
+        speech.onRemoteStop = stopSpeechIfNeeded
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        brightnessBeforeReading = Double(UIScreen.main.brightness)
+        if storedReaderBrightness >= 0.05 {
+            followsSystemBrightness = false
+            readerBrightness = storedReaderBrightness
+            UIScreen.main.brightness = CGFloat(storedReaderBrightness)
+        } else {
+            readerBrightness = brightnessBeforeReading
         }
-        .onChange(of: readAloudWakeLock) { _ in
-            updateIdleTimer()
+        ReaderScreenOrientation.apply(screenOrientation)
+        if ProcessInfo.processInfo.arguments.contains("-uiDemoBookmarks") {
+            activeSheet = .bookmarks
         }
-        .onChange(of: scenePhase) { phase in
-            if phase == .active {
-                if !followsSystemBrightness {
-                    UIScreen.main.brightness = CGFloat(readerBrightness)
-                }
-                activity.beginReading(book)
-            } else {
-                isAutoReading = false
-                if !followsSystemBrightness {
-                    UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
-                }
-                saveProgress(immediate: true)
-                activity.cancelReading(book)
+        if ProcessInfo.processInfo.arguments.contains("-uiDemoReaderMenu") {
+            showsReaderMenu = true
+        }
+        if ProcessInfo.processInfo.arguments.contains("-uiDemoAutoReadingActive") {
+            isAutoReading = true
+        }
+        if ProcessInfo.processInfo.arguments.contains("-uiDemoReaderStyle") {
+            DispatchQueue.main.async { activeSheet = .appearance }
+        }
+        if ProcessInfo.processInfo.arguments.contains("-uiDemoAutoRead") {
+            DispatchQueue.main.async { activeSheet = .autoRead }
+        }
+    }
+
+    private func endReaderSessionIfNeeded() {
+        guard !showsTableOfContents else { return }
+        checkCloudOnExit()
+        readerSessionActive = false
+        stopSpeechIfNeeded()
+        speechChapterLoad?.task.cancel()
+        speechChapterLoad = nil
+        model.stopBackgroundReading()
+        isAutoReading = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        saveProgress(immediate: true)
+        if let onFinish {
+            let save = progressSaveTask
+            Task { [model] in
+                await save?.value
+                onFinish(model)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
-            batteryLevel = UIDevice.current.batteryLevel
+        ReaderScreenOrientation.restoreApplicationDefault()
+        if sessionEPUBMode != .original { finishReadingActivity() }
+        UIDevice.current.isBatteryMonitoringEnabled = false
+        if !followsSystemBrightness {
+            UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)) { _ in
-            batteryState = UIDevice.current.batteryState
+        speech.onNextChapter = nil
+        speech.onPreviousChapter = nil
+        speech.onRemoteStop = nil
+    }
+
+    private func finishReadingActivity() {
+        if enableReadRecord {
+            Task { [activity, book] in await activity.endReading(book) }
+        } else {
+            activity.cancelReading(book)
         }
-        .onChange(of: screenOrientation) { value in
-            ReaderScreenOrientation.apply(value)
+    }
+
+    private var readerLoadingTasks: some View {
+        let generation = model.chapterLoadGeneration
+        return Color.clear
+        .onChange(of: replaceRules.rules) { rules in model.replaceReadingRules(rules, at: readerPosition) }
+        .task(id: generation) {
+            // A playing reader starts its own load even when SwiftUI is offscreen.
+            guard generation == model.chapterLoadGeneration, !Task.isCancelled else { return }
+            if let previous = speechChapterLoad {
+                guard previous.generation != generation else { return }
+                previous.task.cancel()
+                speechChapterLoad = nil
+                if speech.awaitsContinuation { stopSpeechIfNeeded() }
+            }
+            await loadReaderChapter(generation: generation)
         }
-        .onChange(of: themeMode) { _ in
-            isAutoReading = false
-            readerJumpPosition = nil
-            currentPage = 1
-            totalPages = 1
+        .task(id: "\(model.chapterLoadGeneration):\(model.currentIndex):\(model.hasLoadedCurrentChapter)") {
+            model.checkForNewChapters(using: library) { readerPosition }
         }
-        .onChange(of: pageAnimation) { value in
-            isAutoReading = false
-            saveProgress(immediate: true)
+        .task(id: "\(model.chapterLoadGeneration):\(pageAnimation == 3):\(model.hasLoadedCurrentChapter):\(model.scrollRevision):\(model.chapters.count)") {
+            guard pageAnimation == 3 else { return }
+            await model.prepareContinuousReading(rules: model.usesReplaceRules ? replaceRules.rules : [])
+        }
+        .task { await loadHTTPEngines() }
+        .task(id: model.book.bookUrl) {
+            if isLocalEPUB { await model.prepareEPUBHierarchy() }
+        }
+        .task {
+            for await state in await OfflineSpeechSynthesizer.shared.installationUpdates() {
+                offlineInstallation = state
+            }
+        }
+        .task {
+            let storedImage = await Task.detached(priority: .utility) { ReaderBackgroundStore.load() }.value
+            if !Task.isCancelled, backgroundImage == nil { backgroundImage = storedImage }
+        }
+    }
+
+    private func loadReaderChapter(generation: Int, continuingSpeech: Bool = false) async {
+        guard !Task.isCancelled, generation == model.chapterLoadGeneration else { return }
+        isWaitingForNextChapter = false
+        isWaitingForPreviousChapter = false
+        let needsInitialPosition = !model.hasLoadedCurrentChapter
+        let pending = progressSaveTask
+        let pendingGeneration = progressSaveGeneration
+        readerJumpPosition = nil
+        readerPageRanges = []
+        if needsInitialPosition { readerPosition = model.requestedPosition }
+        await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [])
+        guard !Task.isCancelled, generation == model.chapterLoadGeneration else { return }
+        if let progression = pendingEPUBProgression {
+            pendingEPUBProgression = nil
+            let clamped = min(max(progression, 0), 1)
+            let mapped = Int((Double(max(model.content.utf16.count - 1, 0)) * clamped).rounded())
+            readerPosition = pageAnimation == 3
+                ? continuousPosition(mapped, content: model.content)
+                : min(mapped, max(model.content.utf16.count - 1, 0))
             readerJumpPosition = readerPosition
-            currentPage = 1
-            totalPages = 1
-            UserDefaults.standard.set(value, forKey: "pageAnim")
-            let updatedBook = model.useGlobalPageAnimation()
-            saveReaderSetting(updatedBook) { $0.pageAnim = -1 }
+        } else if needsInitialPosition {
+            readerPosition = pageAnimation == 3
+                ? continuousPosition(model.requestedPosition, content: model.content)
+                : min(model.requestedPosition, max(model.content.utf16.count - 1, 0))
         }
+        if usesCloudProgress, checkedCloudBook != book.id, let progress = currentCloudPosition {
+            checkedCloudBook = book.id
+            cloud.check(progress)
+        }
+        if continuingSpeech {
+            speech.continueWhenReady {
+                guard generation == model.chapterLoadGeneration else { return }
+                configureSpeech()
+                startConfiguredSpeech(from: model.requestedPosition)
+            }
+        } else if startsSpeechFromEPUB {
+            if !hasLoadedSpeechEngines { await loadHTTPEngines() }
+            guard !Task.isCancelled, generation == model.chapterLoadGeneration, startsSpeechFromEPUB else { return }
+            startsSpeechFromEPUB = false
+            configureSpeech()
+            scheduleSpeechTimer()
+            startConfiguredSpeech()
+        }
+        // Keep progress writes ordered without holding up playback.
+        await pending?.value
+        guard !Task.isCancelled, generation == model.chapterLoadGeneration else { return }
+        if progressSaveGeneration == pendingGeneration { progressSaveTask = nil }
+        if let chapter = model.currentChapter {
+            await library.updateProgress(for: book, chapter: chapter, position: readerPosition)
+        }
+    }
+
+    private var readerObservers: some View {
+        ZStack {
+            readerRuntimeObservers.readerStageBoundary()
+            readerSpeechObservers.readerStageBoundary()
+        }
+    }
+
+    private var readerRuntimeObservers: some View {
+        Color.clear
+            .onAppear { updateIdleTimer() }
+            .onChange(of: keepScreenOn) { _ in updateIdleTimer() }
+            .onChange(of: isAutoReading) { _ in updateIdleTimer() }
+            .onChange(of: adjacentReadiness) { _ in
+                if model.isContinuationWindowReady, isWaitingForNextChapter {
+                    isWaitingForNextChapter = false
+                    readerRenderRevision &+= 1
+                }
+                if model.isPreviousWindowReady, isWaitingForPreviousChapter {
+                    advanceToPreparedPreviousChapter()
+                }
+            }
+            .onChange(of: scenePhase) { phase in
+                if cloudLifecycle.shouldCheck(on: phase, hasConflict: cloud.conflict != nil, isBusy: cloud.busy),
+                   usesCloudProgress, let local = currentCloudPosition {
+                    cloud.check(local)
+                }
+                if phase == .active {
+                    if !followsSystemBrightness {
+                        UIScreen.main.brightness = CGFloat(readerBrightness)
+                    }
+                    if enableReadRecord { activity.beginReading(book) }
+                } else {
+                    isAutoReading = false
+                    if !followsSystemBrightness {
+                        UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
+                    }
+                    saveProgress(immediate: true)
+                    finishReadingActivity()
+                }
+            }
+            .onChange(of: screenOrientation) { value in
+                ReaderScreenOrientation.apply(value)
+            }
+            .onChange(of: themeMode) { _ in
+                isAutoReading = false
+                readerJumpPosition = nil
+                currentPage = 1
+                totalPages = 1
+            }
+            .onChange(of: pageAnimation) { value in
+                isAutoReading = false
+                saveProgress(immediate: true)
+                readerJumpPosition = readerPosition
+                currentPage = 1
+                totalPages = 1
+                UserDefaults.standard.set(value, forKey: "pageAnim")
+                let updatedBook = model.useGlobalPageAnimation()
+                saveReaderSetting(updatedBook) { $0.pageAnim = -1 }
+            }
+    }
+
+    private var readerSpeechObservers: some View {
+        Color.clear
+            .onChange(of: speech.isSpeaking) { _ in updateIdleTimer() }
+            .onChange(of: readAloudWakeLock) { _ in updateIdleTimer() }
+            .onChange(of: readerViewport) { _ in resumePageSpeechAfterLayout() }
+            .onChange(of: speech.currentSegmentIndex) { index in
+                guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+                let position = model.paragraphs[index].id
+                readerJumpPosition = nil
+                DispatchQueue.main.async { readerJumpPosition = position }
+            }
+            .onChange(of: readAloudByPage) { _ in
+                restartSpeechAfterReaderLayoutChange()
+            }
     }
 
 
@@ -411,28 +682,14 @@ struct ReaderView: View {
         }
     }
 
+    private var waitingForChapter: Bool {
+        model.content.isEmpty && !model.hasLoadedCurrentChapter
+    }
+
     @ViewBuilder private var readerContent: some View {
-        if pageAnimation != 3,
-           (model.isLoading && model.content.isEmpty) || (model.content.isEmpty && !model.hasLoadedCurrentChapter) {
-            VStack(spacing: 14) {
-                ProgressView()
-                    .controlSize(.regular)
-                Text("正在打开本章")
-                    .font(.subheadline.weight(.medium))
-                Text(model.title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .foregroundStyle(foregroundColor)
-            .background(backgroundColor.ignoresSafeArea())
-            .contentShape(Rectangle())
-            .onTapGesture { showsReaderMenu.toggle() }
-            .transition(.opacity)
-        } else if pageAnimation != 3, model.content.isEmpty && model.hasLoadedCurrentChapter {
+        if pageAnimation != 3, model.content.isEmpty && model.hasLoadedCurrentChapter {
             VStack(spacing: 18) {
-                Image(systemName: "text.page.slash").font(.largeTitle)
+                Image(systemName: "doc.text").font(.largeTitle)
                 Text(model.currentChapterError == nil ? "正文为空" : "本章加载失败").font(.title3.weight(.semibold))
                 Text(model.currentChapterError ?? "本章暂无正文。")
                     .font(.subheadline).multilineTextAlignment(.center)
@@ -446,17 +703,34 @@ struct ReaderView: View {
             .foregroundStyle(foregroundColor)
             .background(backgroundColor.ignoresSafeArea())
         } else {
-            GeometryReader { geometry in
-                VStack(spacing: 0) {
-                    if headerVisible { readerTipBar(isHeader: true) }
-                    readerSurface.clipped()
-                    if footerVisible { readerTipBar(isHeader: false) }
+            VStack(spacing: 0) {
+                if headerVisible {
+                    readerTipBar(isHeader: true)
+                        .opacity(showsReaderMenu ? 0 : 1)
                 }
-                // Reuse the upper part of the home-indicator safe area while
-                // keeping at least 14 points clear at the bottom of the screen.
-                .padding(.bottom, -min(20, max(geometry.safeAreaInsets.bottom - 14, 0)))
-                .frame(maxWidth: readingColumnMaxWidth)
-                .frame(maxWidth: .infinity)
+                readerSurface
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear
+                                .task(id: geometry.size) {
+                                    if geometry.size.width > 0, geometry.size.height > 0 { readerViewport = geometry.size }
+                                }
+                        }
+                    }
+                    .transaction { $0.animation = nil }
+                    .allowsHitTesting(!waitingForChapter)
+                    .accessibilityHidden(waitingForChapter)
+                readerFooter
+                    .opacity(showsReaderMenu ? 0 : 1)
+            }
+            .frame(maxWidth: readingColumnMaxWidth)
+            .frame(maxWidth: .infinity)
+            .overlay {
+                if waitingForChapter, model.isWaitingForSource || model.onlineSourceID == nil {
+                    ReaderChapterLoadingOverlay(title: model.title, foreground: foregroundColor, background: backgroundColor)
+                        .id(model.chapterLoadGeneration)
+                        .onTapGesture { showsReaderMenu.toggle() }
+                }
             }
             .overlay(alignment: .bottom) {
                 if let error = model.currentChapterError, !showsReaderMenu {
@@ -481,9 +755,9 @@ struct ReaderView: View {
             Button {
                 Task {
                     if pageAnimation == 3, model.scrollChapters.contains(where: { $0.id == model.currentIndex }) {
-                        await model.retryContinuousChapter(index: model.currentIndex, rules: activeRules)
+                        await model.retryContinuousChapter(index: model.currentIndex, rules: model.usesReplaceRules ? replaceRules.rules : [])
                     } else {
-                        await model.load(rules: activeRules, forceRefresh: true)
+                        await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [], forceRefresh: true)
                     }
                 }
             } label: {
@@ -507,6 +781,42 @@ struct ReaderView: View {
         saveProgress(immediate: true)
         showsReaderMenu = false
         sourceSwitchBook = model.bookForSourceSwitch(position: readerPosition)
+    }
+
+    private func openChapterComments(at index: Int) {
+        guard let target = model.commentsTarget(at: index) else { return }
+        showsReaderMenu = false
+        chapterCommentsTarget = target
+    }
+
+    @ViewBuilder private var readerFooter: some View {
+        if pageAnimation != 3, model.commentsTarget(at: model.currentIndex) != nil {
+            // A changing footer height would repaginate the text precisely when the last page appears.
+            HStack(spacing: 0) {
+                if footerVisible {
+                    readerTipBar(isHeader: false)
+                } else {
+                    Spacer(minLength: 0)
+                }
+                if !readerPageRanges.isEmpty, currentPage == totalPages {
+                    Button {
+                        openChapterComments(at: model.currentIndex)
+                    } label: {
+                        Label("本章评论", systemImage: "text.bubble")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .foregroundStyle(foregroundColor)
+                    .accessibilityIdentifier("reader.chapterEndComments")
+                }
+            }
+            .frame(minHeight: 44)
+        } else if footerVisible {
+            readerTipBar(isHeader: false)
+        }
     }
 
     @ViewBuilder private var readerSurface: some View {
@@ -537,13 +847,13 @@ struct ReaderView: View {
         } else if pageAnimation == 3 {
             ReaderScrollView(
                 configuration: readerTextConfiguration,
-                chapters: model.scrollChapters,
+                chapters: model.visibleScrollChapters,
                 resetID: model.scrollRevision,
                 activeIndex: model.currentIndex,
                 loadingAhead: model.isLoadingScrollAhead,
                 loadingBehind: model.isLoadingScrollBehind,
                 onNeedChapters: { direction in
-                    Task { await model.extendContinuousReading(direction: direction, rules: activeRules) }
+                    Task { await model.extendContinuousReading(direction: direction, rules: model.usesReplaceRules ? replaceRules.rules : []) }
                 },
                 onPositionChanged: { index, position in
                     if index != model.currentIndex {
@@ -554,10 +864,43 @@ struct ReaderView: View {
                     let resolved = min(max(position, 0), model.content.utf16.count)
                     if readerPosition != resolved { readerPosition = resolved }
                 },
-                onRetainChapters: { model.retainContinuousChapters($0) }
+                onRetainChapters: { model.retainContinuousChapters($0) },
+                onOpenComments: openChapterComments
             )
         } else {
             readerTextConfiguration
+        }
+    }
+
+    private struct MediaWindow: Equatable {
+        let source: String
+        let book: Book.ID
+        let chapters: [ReaderScrollChapter]
+    }
+
+    private var mediaChapters: [ReaderScrollChapter] {
+        guard !model.hasImageContent else { return [] }
+        let chapters = pageAnimation == 3 ? model.visibleScrollChapters :
+            [ReaderScrollChapter(id: model.currentIndex, title: model.title, content: model.content)]
+        return chapters.filter { $0.content.contains("<") }
+    }
+
+    private func activateCard(chapter index: Int, item: ChapterInlineMedia.Item) {
+        guard model.chapters.indices.contains(index), let action = item.action, cardAction == nil else { return }
+        let chapter = model.chapters[index], book = model.book, source = model.imageSource
+        cardAction = Task { @MainActor in
+            defer { cardAction = nil }
+            do {
+                let decoder = JSONDecoder()
+                func variables(_ raw: String?) -> [String: String] {
+                    raw.flatMap { try? decoder.decode([String: String].self, from: Data($0.utf8)) } ?? [:]
+                }
+                let scope = variables(book.variable).merging(variables(chapter.variable)) { _, value in value }
+                _ = try await interaction.evaluator.evaluateAsync(script: action, result: .string(item.request),
+                    executionContext: .init(variables: scope, baseURL: chapter.baseUrl.isEmpty ? chapter.url : chapter.baseUrl,
+                                            source: source, book: book, chapter: chapter))
+            } catch where !Task.isCancelled { interaction.message = error.localizedDescription }
+            catch {}
         }
     }
 
@@ -574,6 +917,7 @@ struct ReaderView: View {
             isVolume: model.currentChapter?.isVolume == true,
             fontSize: fontSize,
             fontPath: fontPath,
+            fontRevision: fontRevision,
             letterSpacing: letterSpacing,
             lineSpacing: lineSpacing,
             paragraphSpacing: paragraphSpacing,
@@ -615,10 +959,13 @@ struct ReaderView: View {
                 }
                 if model.canGoNext {
                     showsReaderMenu = false
-                    readerPosition = boundaryPosition
-                    saveProgress(immediate: true)
+                    saveProgress(immediate: true, at: boundaryPosition)
                     readerJumpPosition = nil
-                    turnPagedChapter(1)
+                    // Keep every chapter in its own TextKit document. Appending
+                    // text here makes the absolute UTF-16 offset belong to the
+                    // previous chapter while progress is saved under the next.
+                    model.goNext()
+                    readerPosition = model.requestedPosition
                 } else {
                     isAutoReading = false
                 }
@@ -630,10 +977,10 @@ struct ReaderView: View {
                 }
                 guard model.canGoPrevious else { return }
                 showsReaderMenu = false
-                readerPosition = boundaryPosition
-                saveProgress(immediate: true)
+                saveProgress(immediate: true, at: boundaryPosition)
                 readerJumpPosition = nil
-                turnPagedChapter(-1)
+                model.goPrevious(position: Int.max)
+                if model.hasLoadedCurrentChapter { readerPosition = max(0, model.content.utf16.count - 1) }
             },
             onEnteredPrevious: { position in
                 guard pageAnimation == 3, model.canGoPrevious, model.hasPreviousWindow else { return }
@@ -653,23 +1000,11 @@ struct ReaderView: View {
             onCancelNextLoading: { isWaitingForNextChapter = false },
             onPageChanged: pageDidChange,
             onTapAction: handleTapAction,
-            chapterTransition: model.chapterTransition,
-            onWillTurnPage: { model.cancelPagedChapterTurn() },
-            canGoPreviousChapter: model.canGoPrevious,
-            canGoNextChapter: model.canGoNext,
-            onPrepareChapter: { direction in
-                await model.preparePagedChapter(direction: direction, rules: activeRules)
-            },
-            onCommitChapter: { prepared in
-                saveProgress(immediate: true)
-                readerJumpPosition = nil
-                guard model.commitPagedChapter(prepared) else { return false }
-                readerPosition = model.requestedPosition
-                return true
-            },
-            onCancelChapterPreparation: { model.cancelPagedChapterTurn() },
-            pageBackgroundColor: resolvedStyle.background,
-            pageBackgroundImage: activeBackgroundImage
+            holdsDisplayedPage: waitingForChapter,
+            chapterGeneration: model.displayedChapterGeneration,
+            media: inlineImages.presentation(activate: activateCard), chapterIndex: model.currentIndex, hardwareInput: hardwareInput,
+            paperColor: resolvedStyle.background, paperImage: activeBackgroundImage, adjacentChapterIndex: model.navigationIndex,
+            chapterPreview: model.pageTurnPreview
         )
     }
 
@@ -722,7 +1057,7 @@ struct ReaderView: View {
     }
 
     private var resolvedStyle: ReaderStylePreset {
-        themeMode == "3" ? .eInk : ReaderStylePreset.resolve(theme)
+        palette.resolved
     }
 
     private var headerVisible: Bool {
@@ -738,19 +1073,11 @@ struct ReaderView: View {
     private var pausesAutoReading: Bool {
         isWaitingForNextChapter
             || isWaitingForPreviousChapter
-            || model.pagedChapterDirection != nil
             || showsReaderMenu
             || showsTableOfContents
-            || showsBookmarks
+            || activeSheet != nil
+            || chapterCommentsTarget != nil
             || illustrationChapter != nil
-            || showsAutoReadControls
-            || showsStyleControls
-            || showsContentSearch
-            || showsReplaceRules
-            || showsReaderSettings
-            || showsCacheManagement
-            || showsClickActionSettings
-            || showsContentEditor
     }
 
 
@@ -759,113 +1086,81 @@ struct ReaderView: View {
             readerTipRow(
                 isHeader ? [tipHeaderLeft, tipHeaderMiddle, tipHeaderRight] : [tipFooterLeft, tipFooterMiddle, tipFooterRight],
                 date: context.date,
-                showDivider: isHeader ? showHeaderLine : showFooterLine,
                 isHeader: isHeader
             )
-            .padding(.top, isHeader ? headerPaddingTop : max(footerPaddingTop - 6, 0))
-            .padding(.bottom, isHeader ? headerPaddingBottom : footerPaddingBottom + min(footerPaddingTop, 6))
-            .offset(y: isHeader ? 0 : -6)
+            .padding(.top, isHeader ? headerPaddingTop : footerPaddingTop)
+            .padding(.bottom, isHeader ? headerPaddingBottom : footerPaddingBottom)
+            .overlay(alignment: isHeader ? .bottom : .top) {
+                if isHeader ? showHeaderLine : showFooterLine {
+                    Divider().overlay(foregroundColor.opacity(0.35))
+                }
+            }
         }
-        .allowsHitTesting(isHeader)
+        .allowsHitTesting(false)
     }
 
-    private func readerTipRow(_ values: [Int], date: Date, showDivider: Bool, isHeader: Bool) -> some View {
-        let texts = values.map { readerTipText($0, date: date) }
-        let nonempty = values.indices.filter { !texts[$0].isEmpty }
-        let hasTitle = nonempty.contains { values[$0] == 1 || values[$0] == 7 }
-        let active = hasTitle ? nonempty : Array(values.indices)
-        return HStack(spacing: isHeader ? 2 : 8) {
-            if isHeader {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.backward")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .frame(width: 20, height: 18)
-                .accessibilityLabel("退出阅读")
-                .accessibilityIdentifier("reader.headerBack")
-            }
-            ForEach(active, id: \.self) { index in
-                let isTitle = values[index] == 1 || values[index] == 7
-                readerTipContent(values[index], text: texts[index])
-                    .frame(maxWidth: hasTitle && !isTitle ? nil : .infinity,
-                           alignment: index == 0 ? .leading : (index == 1 ? .center : .trailing))
-                    .layoutPriority(isTitle ? 0 : 1)
-                    .allowsHitTesting(false)
+    private func readerTipRow(_ values: [Int], date: Date, isHeader: Bool) -> some View {
+        let left = Text(readerTipText(values[0], date: date))
+        let middle = readerTipText(values[1], date: date)
+        let right = Text(readerTipText(values[2], date: date))
+        return HStack(spacing: 8) {
+            if middle.isEmpty {
+                left
+                Spacer(minLength: 8)
+                right.layoutPriority(1)
+            } else {
+                left.frame(maxWidth: .infinity, alignment: .leading)
+                Text(middle).frame(maxWidth: .infinity, alignment: .center)
+                right.frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-        .frame(maxWidth: .infinity)
-        .font(.system(size: isHeader ? 11 : 10))
-        .foregroundStyle(foregroundColor.opacity(0.48))
+        .font(.system(size: 12))
+        .foregroundStyle(foregroundColor)
         .lineLimit(1)
         .padding(.leading, isHeader ? headerPaddingLeft : footerPaddingLeft)
         .padding(.trailing, isHeader ? headerPaddingRight : footerPaddingRight)
-        .overlay(alignment: .bottom) {
-            if showDivider { Divider().overlay(foregroundColor.opacity(0.35)) }
-        }
-    }
-
-    @ViewBuilder
-    private func readerTipContent(_ value: Int, text: String) -> some View {
-        if [3, 8, 9, 10].contains(value) {
-            HStack(spacing: 4) {
-                if value == 8 || value == 9 { Text(text) }
-                readerBatteryIcon
-            }
-        } else {
-            Text(text)
-        }
-    }
-
-    private var readerBatteryIcon: some View {
-        let fraction = min(max(Double(batteryLevel), 0), 1)
-        let percentage = Int((fraction * 100).rounded())
-        let charging = batteryState == .charging || batteryState == .full
-        return HStack(spacing: 0.5) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 2).strokeBorder(lineWidth: 0.8)
-                GeometryReader { geometry in
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(foregroundColor.opacity(0.22))
-                        .frame(width: geometry.size.width * fraction)
-                }
-                .padding(1.5)
-                if charging {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 6, weight: .bold))
-                }
-            }
-            .frame(width: 18, height: 9)
-            RoundedRectangle(cornerRadius: 0.75).frame(width: 1.5, height: 4)
-        }
-        .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(batteryLevel >= 0 ? "电量 \(percentage)%" : "电量未知")
-        .accessibilityValue(batteryState == .full ? "已充满" : (charging ? "充电中" : "未充电"))
     }
 
     private func readerTipText(_ value: Int, date: Date) -> String {
-        let time = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-        let chapterCount = max(model.chapters.filter { !$0.isVolume }.count, 1)
-        let readableIndex = model.chapters.prefix(model.currentIndex + 1).filter { !$0.isVolume }.count
-        let chapterFraction = chapterPageFraction
-        let progress = min(max((Double(max(readableIndex - 1, 0)) + chapterFraction) / Double(chapterCount), 0), 1)
-        let progressText = String(format: "%.1f%%", progress * 100)
+        var time: String { date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
+        var battery: Int {
+            let level = UIDevice.current.batteryLevel
+            return level >= 0 ? Int((level * 100).rounded()) : 100
+        }
+        var progressText: String { String(format: "%.1f%%", chapterProgress * 100) }
         switch value {
         case 1: return model.title
         case 2: return time
-        case 3: return "电量"
+        case 3: return batteryGlyph(for: battery)
         case 4: return "\(currentPage)/\(totalPages)"
         case 5: return progressText
         case 6: return "\(currentPage)/\(totalPages)  \(progressText)"
         case 7: return book.name
-        case 8: return time
-        case 9: return time
-        case 10: return "电量"
-        case 11: return "\(readableIndex)/\(chapterCount)"
+        case 8: return "\(time) \(batteryGlyph(for: battery))"
+        case 9: return "\(time) \(battery)%"
+        case 10: return "\(battery)%"
+        case 11: return "\(model.currentChapterNumber)/\(model.directory.readableIndices.count)"
         default: return ""
+        }
+    }
+
+    private func batteryGlyph(for percentage: Int) -> String {
+        switch percentage {
+        case 85...: "▰▰▰▰"
+        case 60..<85: "▰▰▰▱"
+        case 35..<60: "▰▰▱▱"
+        case 15..<35: "▰▱▱▱"
+        default: "▱▱▱▱"
+        }
+    }
+
+    private func performPendingSheetTransition() {
+        guard let pending = pendingSheetTransition else { return }
+        pendingSheetTransition = nil
+        switch pending {
+        case .sheet(let sheet): activeSheet = sheet
+        case .tableOfContents: showsTableOfContents = true
+        case .readerMenu: showsReaderMenu = true
         }
     }
 
@@ -873,70 +1168,134 @@ struct ReaderView: View {
         .primary
     }
 
-    private var readerChromeBackground: some View {
-        Rectangle().fill(.regularMaterial)
+    private var isNightChrome: Bool {
+        resolvedStyle.id == "night"
+    }
+
+    private var isEInkChrome: Bool {
+        themeMode == "3"
     }
 
     private var chapterProgress: Double {
-        let chapter = max(model.chapters.filter { !$0.isVolume }.count, 1)
-        let readable = model.chapters.prefix(model.currentIndex + 1).filter { !$0.isVolume }.count
-        let pagePart = chapterPageFraction
-        return min(max((Double(max(readable - 1, 0)) + pagePart) / Double(chapter), 0), 1)
+        let count = model.directory.readableIndices.count
+        guard count > 0, model.currentChapterNumber > 0 else { return 0 }
+        return (Double(model.currentChapterNumber - 1) + chapterPageFraction) / Double(count)
     }
 
     private var chapterPageFraction: Double {
+        guard model.hasLoadedCurrentChapter, !model.content.isEmpty else { return 0 }
         guard totalPages > 1 else { return 1 }
         return min(max(Double(max(currentPage - 1, 0)) / Double(totalPages - 1), 0), 1)
     }
 
 
     private var readerTopChrome: some View {
-        HStack(spacing: 4) {
-            readerChromeIconButton("chevron.backward", label: "返回") { dismiss() }
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 10) {
+            ReaderChromeCircleButton(
+                icon: "chevron.backward",
+                label: "返回",
+                isNight: isNightChrome,
+                isEInk: isEInkChrome
+            ) {
+                dismiss()
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
                 Text(book.name)
-                    .font(.subheadline.weight(.medium))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
-                HStack(spacing: 4) {
-                    Text(model.title).lineLimit(1)
-                    if model.isCaching {
-                        Text("缓存 \(model.cacheCompleted)/\(model.cacheTotal)")
-                            .accessibilityLabel("正在缓存章节")
-                    } else if model.loadedFromCache {
-                        Image(systemName: "arrow.down.circle")
+                HStack(spacing: 5) {
+                    Text(model.title)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if model.loadedFromCache {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.tertiary)
                             .accessibilityLabel("已缓存")
                     }
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
-            readerChromeIconButton(bookmarkSaved ? "bookmark.fill" : "bookmark", label: "书签") {
-                addBookmark()
+
+            HStack(spacing: 2) {
+                let bookmarks = currentBookmarks
+                let bookmarkSaved = !bookmarks.isEmpty
+                ReaderChromeCircleButton(
+                    icon: bookmarkSaved ? "bookmark.fill" : "bookmark",
+                    label: "书签",
+                    isNight: isNightChrome,
+                    isEInk: isEInkChrome,
+                    isAccent: bookmarkSaved,
+                    iconSize: 14
+                ) {
+                    switch bookmarks.count {
+                    case 0: addBookmark()
+                    case 1: removeBookmarks(bookmarks)
+                    default: bookmarksToRemove = bookmarks
+                    }
+                }
+                .accessibilityValue(bookmarkSaved ? "已添加" : "添加当前位置")
+                .accessibilityHint(bookmarkSaved ? "移除当前位置的书签" : "保存当前位置")
+                .disabled(isSavingBookmark || !model.hasLoadedCurrentChapter)
+
+                readerMoreMenu
             }
-            .accessibilityValue(bookmarkSaved ? "已添加" : "添加当前位置")
-            .disabled(isSavingBookmark)
-            readerMoreMenu
         }
         .foregroundStyle(readerChromeTint)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
         .frame(maxWidth: .infinity)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        .background { readerChromeBackground.ignoresSafeArea(edges: .top) }
+        .background {
+            ReaderFrostedChromeBackground(isNight: isNightChrome, isEInk: isEInkChrome)
+                .ignoresSafeArea(edges: .top)
+                .shadow(
+                    color: isEInkChrome ? .clear : Color.black.opacity(isNightChrome ? 0.34 : 0.05),
+                    radius: 12,
+                    x: 0,
+                    y: 4
+                )
+        }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color(uiColor: .separator).opacity(0.35)).frame(height: 0.5)
+            Rectangle()
+                .fill(isEInkChrome ? Color.primary.opacity(0.2) : ReaderChromePalette.hairline)
+                .frame(height: 0.5)
         }
     }
 
     private var readerMoreMenu: some View {
         Menu {
+            if model.commentsTarget(at: model.currentIndex) != nil {
+                Button("本章评论", systemImage: "text.bubble") {
+                    openChapterComments(at: model.currentIndex)
+                }
+                .accessibilityIdentifier("reader.chapterComments")
+            }
+            if usesCloudProgress {
+                Button("跨设备续读", systemImage: "icloud") {
+                    showsReaderMenu = false
+                    activeSheet = .cloudProgress
+                    if let local = currentCloudPosition { cloud.check(local) }
+                }
+            }
+            Button("本章净化", systemImage: "wand.and.stars") {
+                showsReaderMenu = false
+                activeSheet = .purification
+            }
             Button("搜索正文", systemImage: "magnifyingglass") {
                 showsReaderMenu = false
-                showsContentSearch = true
+                activeSheet = .search
             }
-            if book.origin == "local", URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub" {
+            if isLocalEPUB {
+                Button(EPUBReadingMode.original.title, systemImage: "book") {
+                    showsReaderMenu = false
+                    sessionEPUBMode = .original
+                }
                 Button("本章插图", systemImage: "photo.on.rectangle") {
                     showsReaderMenu = false
                     illustrationChapter = model.currentChapter
@@ -944,143 +1303,141 @@ struct ReaderView: View {
             }
             Button("书签列表", systemImage: "bookmark") {
                 showsReaderMenu = false
-                showsBookmarks = true
+                activeSheet = .bookmarks
             }
-            Button(isAutoReading ? "停止自动阅读" : "自动阅读", systemImage: isAutoReading ? "stop" : "play") {
-                if isAutoReading {
-                    isAutoReading = false
-                } else {
+            if isAutoReading {
+                Button("自动阅读调速", systemImage: "speedometer") {
                     showsReaderMenu = false
-                    showsAutoReadControls = true
+                    activeSheet = .autoRead
                 }
+                .disabled(model.hasImageContent)
+                Button("停止自动阅读", systemImage: "stop", role: .destructive) {
+                    isAutoReading = false
+                }
+            } else {
+                Button("自动阅读", systemImage: "play") {
+                    showsReaderMenu = false
+                    activeSheet = .autoRead
+                }
+                .disabled(model.hasImageContent)
             }
-            .disabled(model.hasImageContent)
             Divider()
             Button(resolvedStyle.id == "night" ? "切换为日间" : "切换为夜间", systemImage: resolvedStyle.id == "night" ? "sun.max" : "moon") {
                 toggleNightTheme()
             }
             .disabled(themeMode == "3")
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 20, weight: .regular))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            ReaderChromeCircleIcon(
+                systemName: "ellipsis",
+                isNight: isNightChrome,
+                isEInk: isEInkChrome,
+                iconSize: 15
+            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReaderTactileButtonStyle())
         .accessibilityLabel("更多")
     }
 
     private var readerBottomChrome: some View {
-        VStack(spacing: 12) {
-            readerChapterControls
-            Rectangle().fill(Color(uiColor: .separator).opacity(0.35)).frame(height: 0.5)
-            LazyVGrid(columns: readerToolbarColumns, spacing: 12) {
+        VStack(spacing: 0) {
+            if isAutoReading {
+                readerAutoReadBanner
+                ReaderStyleDivider(isEInk: isEInkChrome, inset: 16)
+            }
+
+            ReaderChapterSlider(
+                directory: model.directory,
+                currentNumber: model.currentChapterNumber,
+                progress: chapterProgress,
+                canGoPrevious: model.canGoPrevious,
+                canGoNext: model.canGoNext,
+                isNight: isNightChrome,
+                isEInk: isEInkChrome,
+                onStepChapter: { direction in moveChapter(direction) }
+            ) { index in
+                if index != model.currentIndex { navigate(to: index) }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            ReaderStyleDivider(isEInk: isEInkChrome, inset: 16)
+
+            LazyVGrid(columns: readerToolbarColumns, spacing: 6) {
                 readerChromeAction("list.bullet", "目录") {
                     showsReaderMenu = false
                     showsTableOfContents = true
                 }
                 if model.canEditContent {
                     readerChromeAction("arrow.triangle.2.circlepath", "换源", action: openSourceSwitch)
-                    .accessibilityIdentifier("reader.changeSource")
-                    .accessibilityValue(book.originName)
+                        .accessibilityIdentifier("reader.changeSource")
+                        .accessibilityValue(book.originName)
                 }
-                readerChromeAction(speech.isSpeaking ? "stop" : "headphones", speech.isSpeaking ? "停止" : "朗读", isActive: speech.isSpeaking) { toggleSpeech() }
-                    .disabled(model.hasImageContent)
-                readerChromeAction("textformat.size", "外观") {
-                    showsReaderMenu = false
-                    showsStyleControls = true
+                if speech.isPaused {
+                    readerChromeAction("play.fill", "继续朗读", isActive: true, action: toggleSpeech)
                 }
                 readerChromeAction(
-                    resolvedStyle.id == "night" ? "sun.max" : "moon",
-                    resolvedStyle.id == "night" ? "日间" : "夜间",
-                    action: toggleNightTheme
+                    speech.hasActivePlayback ? "stop.fill" : "headphones",
+                    speech.hasActivePlayback ? "停止" : "朗读",
+                    isActive: speech.hasActivePlayback,
+                    action: speech.hasActivePlayback ? stopSpeechIfNeeded : toggleSpeech
                 )
-                .disabled(themeMode == "3")
-                .accessibilityIdentifier("reader.toggleDayNight")
+                .disabled(model.hasImageContent)
+                readerChromeAction("textformat.size", "外观") {
+                    showsReaderMenu = false
+                    activeSheet = .appearance
+                }
                 readerChromeAction("gearshape", "设置") {
                     showsReaderMenu = false
-                    showsReaderSettings = true
+                    activeSheet = .settings
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
         }
         .foregroundStyle(readerChromeTint)
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: 560)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        .background { readerChromeBackground.ignoresSafeArea(edges: .bottom) }
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color(uiColor: .separator).opacity(0.35)).frame(height: 0.5)
+        .background {
+            ReaderFrostedChromeBackground(
+                isNight: isNightChrome,
+                isEInk: isEInkChrome,
+                cornerRadius: 26
+            )
         }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity)
     }
 
     private var readerToolbarColumns: [GridItem] {
-        let count = dynamicTypeSize.isAccessibilitySize ? (model.canEditContent ? 3 : 2) : (model.canEditContent ? 5 : 4)
+        let actions = (model.canEditContent ? 5 : 4) + (speech.isPaused ? 1 : 0)
+        let count = dynamicTypeSize.isAccessibilitySize ? (actions + 1) / 2 : actions
         return Array(repeating: GridItem(.flexible(), spacing: 0), count: count)
-    }
-
-    private var readerChapterControls: some View {
-        HStack(spacing: 16) {
-            readerChromeIconButton("chevron.left", label: "上一章") { moveChapter(-1) }
-                .disabled(!model.canGoPrevious)
-                .opacity(model.canGoPrevious ? 1 : 0.25)
-            VStack(spacing: 8) {
-                HStack {
-                    let chapterCount = model.chapters.filter { !$0.isVolume }.count
-                    let chapterNumber = model.chapters.prefix(model.currentIndex + 1).filter { !$0.isVolume }.count
-                    if #available(iOS 16.0, *) {
-                        ViewThatFits(in: .horizontal) {
-                            Text("第 \(chapterNumber) 章 / 共 \(chapterCount) 章").fixedSize()
-                            Text("\(chapterNumber) / \(chapterCount) 章").fixedSize()
-                        }
-                    } else {
-                        Text("\(chapterNumber) / \(chapterCount) 章").fixedSize()
-                    }
-                    Spacer(minLength: 8)
-                    Text(chapterProgress, format: .percent.precision(.fractionLength(0)))
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                ProgressView(value: chapterProgress)
-                    .tint(readerChromeTint)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("阅读进度")
-            .accessibilityValue(chapterProgress.formatted(.percent.precision(.fractionLength(0))))
-            readerChromeIconButton("chevron.right", label: "下一章") { moveChapter(1) }
-                .disabled(!model.canGoNext)
-                .opacity(model.canGoNext ? 1 : 0.25)
-        }
-    }
-
-    private func readerChromeIconButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 19, weight: .regular))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 
     private func readerChromeAction(_ icon: String, _ title: String, isActive: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 8) {
+            VStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: min(toolbarIconSize, 28), weight: .regular))
-                    .frame(height: 28)
+                    .font(.system(size: min(toolbarIconSize - 2, 23), weight: .medium))
+                    .foregroundStyle(isActive ? ReadingTheme.coral : Color.primary.opacity(0.9))
+                    .frame(width: 44, height: 28)
+                    .background {
+                        if isActive {
+                            Capsule().fill(ReadingTheme.coral.opacity(isNightChrome ? 0.22 : 0.14))
+                        }
+                    }
                 Text(title)
-                    .font(.caption)
-                    .foregroundStyle(isActive ? Color.primary : .secondary)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? ReadingTheme.coral : Color.secondary)
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, minHeight: 58)
+            .frame(maxWidth: .infinity, minHeight: 54)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReaderTactileButtonStyle())
         .accessibilityLabel(title)
     }
 
@@ -1096,188 +1453,23 @@ struct ReaderView: View {
         )
     }
 
-    private var followsSystemBrightnessBinding: Binding<Bool> {
-        Binding(
-            get: { followsSystemBrightness },
-            set: { follows in
-                followsSystemBrightness = follows
-                storedReaderBrightness = follows ? 0 : readerBrightness
-                if follows {
-                    readerBrightness = brightnessBeforeReading
-                    UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
-                }
-            }
-        )
-    }
-
     private func toggleNightTheme() {
-        if resolvedStyle.id == "night" {
-            theme = previousDayTheme == "night" ? "wechat" : previousDayTheme
-        } else {
-            previousDayTheme = resolvedStyle.id
-            theme = "night"
-        }
+        palette.choose(resolvedStyle.id == "night" ? palette.day : "night")
     }
 
     private func moveChapter(_ direction: Int) {
         stopSpeechIfNeeded()
+        showsReaderMenu = false
         saveProgress(immediate: true)
         readerJumpPosition = nil
         if direction < 0 { model.goPrevious() } else { model.goNext() }
         readerPosition = model.requestedPosition
     }
 
-    private func turnPagedChapter(_ direction: Int) {
-        if let pending = model.pagedChapterDirection {
-            guard pending != direction else { return }
-            model.cancelPagedChapterTurn()
-        }
-        Task {
-            if await model.turnPagedChapter(direction: direction, rules: activeRules) {
-                readerPosition = model.requestedPosition
-            } else if model.pagedChapterError != nil {
-                isAutoReading = false
-            }
-        }
-    }
-
-    /// 当前生效的净化规则。
-    /// 独立成计算属性：「方法(参数: 三元表达式)」是新 Xcode 上类型检查超时的常见来源，统一收敛到一处。
-    private var activeRules: [ReplaceRule] {
-        model.usesReplaceRules ? replaceRules.rules : []
-    }
-
-    /// 滚动模式下连续阅读的重排任务 key。
-    /// 独立成计算属性，避免 .task(id:) 的大字符串插值表达式导致类型检查超时。
-    private var continuousReadingTaskKey: String {
-        "\(model.chapterLoadGeneration):\(pageAnimation == 3):\(model.hasLoadedCurrentChapter):\(model.scrollRevision)"
-    }
-
-    /// 滚动模式下预加载前后章以支撑连续阅读。
-    private func prepareContinuousReadingIfNeeded() async {
-        guard pageAnimation == 3 else { return }
-        let rules = activeRules
-        await model.prepareContinuousReading(rules: rules)
-    }
-
-    /// 章节加载任务：等待在途存档、加载正文并同步进度。
-    /// 独立成方法，避免 task 闭包表达式过大导致类型检查超时。
-    private func handleChapterLoad() async {
-        isWaitingForNextChapter = false
-        isWaitingForPreviousChapter = false
-        let needsInitialPosition = !model.hasLoadedCurrentChapter
-        if let pending = progressSaveTask {
-            let pendingGeneration = progressSaveGeneration
-            await pending.value
-            // A newer page callback may have scheduled another save while
-            // this chapter task was waiting. Never erase that newer task's
-            // handle, or a subsequent chapter transition could skip it.
-            if progressSaveGeneration == pendingGeneration {
-                progressSaveTask = nil
-            }
-        }
-        readerJumpPosition = nil
-        if needsInitialPosition {
-            readerPageRanges = []
-            readerPosition = model.requestedPosition
-        }
-        await model.load(rules: activeRules, prefetchNextChapter: pageAnimation != 3)
-        guard !Task.isCancelled else { return }
-        if needsInitialPosition {
-            readerPosition = pageAnimation == 3
-                ? continuousPosition(model.requestedPosition, content: model.content)
-                : min(model.requestedPosition, max(model.content.utf16.count - 1, 0))
-        }
-        if let chapter = model.currentChapter {
-            await library.updateProgress(for: book, chapter: chapter, position: readerPosition)
-        }
-        if resumesSpeechAfterChapterLoad, !model.content.isEmpty {
-            resumesSpeechAfterChapterLoad = false
-            startConfiguredSpeech()
-        }
-    }
-
-    /// 换源完成后的收尾：提交换源、保存进度并重置排版。
-    /// 独立成方法，避免 sheet 嵌套闭包过大导致类型检查超时。
-    @discardableResult
-    private func applySourceSwitchReport(_ report: BookSourceSwitchReport, source: BookSource) async -> Bool {
-        await progressSaveTask?.value
-        if library.contains(book) {
-            guard await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: report) else { return false }
-        }
-        await activity.endReading(book)
-        model.applySourceSwitch(report, source: source)
-        readerPosition = report.book.durChapterPos
-        readerJumpPosition = nil
-        readerPageRanges = []
-        readerRenderRevision &+= 1
-        activity.beginReading(report.book)
-        return true
-    }
-
-    /// 阅读器退出时的清理逻辑。
-    /// 独立成方法，避免 onDisappear 闭包表达式过大导致类型检查超时。
-    private func handleReaderDisappear() {
-        isAutoReading = false
-        UIApplication.shared.isIdleTimerDisabled = false
-        if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
-        saveProgress(immediate: true)
-        ReaderScreenOrientation.restoreApplicationDefault()
-        activity.cancelReading(book)
-        UIDevice.current.isBatteryMonitoringEnabled = false
-        if !followsSystemBrightness {
-            UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
-        }
-        speechTimerTask?.cancel()
-        speechTimerRemaining = 0
-        speech.onNextChapter = nil
-        speech.onPreviousChapter = nil
-        speech.onRemoteStop = nil
-        model.cancelCaching()
-        model.cancelPreloading()
-    }
-
-    /// 阅读器首次出现时的配置逻辑。
-    /// 独立成方法，避免 onAppear 闭包表达式过大导致类型检查超时。
-    private func handleReaderAppear() {
-        updateDefaultTypography()
-        activity.beginReading(book)
-        speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
-        speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
-        speech.onRemoteStop = {
-            speechTimerTask?.cancel()
-            speechTimerRemaining = 0
-            resumesSpeechAfterChapterLoad = false
-        }
-        UIDevice.current.isBatteryMonitoringEnabled = true
-        batteryLevel = UIDevice.current.batteryLevel
-        batteryState = UIDevice.current.batteryState
-        brightnessBeforeReading = Double(UIScreen.main.brightness)
-        if storedReaderBrightness > 0.05 {
-            followsSystemBrightness = false
-            readerBrightness = storedReaderBrightness
-            UIScreen.main.brightness = CGFloat(storedReaderBrightness)
-        } else {
-            readerBrightness = brightnessBeforeReading
-        }
-        backgroundImage = ReaderBackgroundStore.load()
-        ReaderScreenOrientation.apply(screenOrientation)
-        Task { await loadHTTPEngines() }
-        if ProcessInfo.processInfo.arguments.contains("-uiDemoBookmarks") {
-            showsBookmarks = true
-        }
-        if ProcessInfo.processInfo.arguments.contains("-uiDemoReaderMenu") {
-            showsReaderMenu = true
-        }
-        if ProcessInfo.processInfo.arguments.contains("-uiDemoReaderStyle") {
-            DispatchQueue.main.async { showsStyleControls = true }
-        }
-    }
-
     private func requestNextChapter() {
         if pageAnimation == 3 {
             guard model.canGoNext else { isAutoReading = false; return }
-            Task { await model.extendContinuousReading(direction: 1, rules: activeRules) }
+            Task { await model.extendContinuousReading(direction: 1, rules: model.usesReplaceRules ? replaceRules.rules : []) }
             return
         }
         guard model.canGoNext, model.hasContinuationWindow else {
@@ -1324,20 +1516,201 @@ struct ReaderView: View {
 
     private func pageDidChange() {
         saveProgress()
-        guard enableReadRecord else { return }
-        Task { await activity.checkpoint(book) }
+        guard enableReadRecord, readerSessionActive, scenePhase == .active else { return }
+        Task { [activity, book] in await activity.checkpoint(book) }
     }
 
 
+    private var readerAutoReadBanner: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isEInkChrome ? Color.primary : ReadingTheme.coral)
+                Text("自动阅读中")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("\(autoReadSpeed)s/屏")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        Color.primary.opacity(isNightChrome ? 0.10 : 0.06),
+                        in: Capsule()
+                    )
+            }
+            Spacer(minLength: 6)
+            Button {
+                showsReaderMenu = false
+                activeSheet = .autoRead
+            } label: {
+                Text("调速")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 28)
+                    .background(
+                        Color.primary.opacity(isNightChrome ? 0.11 : 0.065),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(ReaderTactileButtonStyle())
+            .accessibilityLabel("调整自动阅读速度")
+
+            Button {
+                isAutoReading = false
+            } label: {
+                Text("停止")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isEInkChrome ? Color.primary : Color.red)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 28)
+                    .background(
+                        isEInkChrome
+                            ? Color.primary.opacity(0.08)
+                            : Color.red.opacity(isNightChrome ? 0.20 : 0.11),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(ReaderTactileButtonStyle())
+            .accessibilityLabel("停止自动阅读")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
     private var autoReadControls: some View {
         ReadingNavigationStack {
-            Form {
-                Section {
-                    HStack {
-                        Text("自动翻页速度")
-                        Spacer()
-                        Text("\(autoReadSpeed)s").monospacedDigit().foregroundStyle(.secondary)
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 14) {
+                    autoReadSpeedCard
+                    autoReadPrimaryActions
+                    autoReadShortcutCard
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 24)
+            }
+            .background(ReaderChromePalette.sheetBackground(isEInk: isEInkChrome).ignoresSafeArea())
+            .navigationTitle("自动阅读")
+            .navigationBarTitleDisplayMode(.inline)
+            .readerStyleNavigationBar(isEInk: isEInkChrome)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        activeSheet = nil
+                    } label: {
+                        Text("继续阅读")
+                            .font(.system(size: 15, weight: .semibold))
                     }
+                }
+            }
+        }
+        .readingPresentationDetents([.medium])
+        .readingPresentationDragIndicator()
+        .readerSheetAllowsInlineScrolling()
+        .readerStageBoundary()
+    }
+
+    private var autoReadSpeedCard: some View {
+        ReaderStyleCard(
+            title: "自动翻页速度",
+            detail: autoReadPaceDescription,
+            isEInk: isEInkChrome
+        ) {
+            VStack(spacing: 11) {
+                HStack(spacing: 0) {
+                    Button {
+                        autoReadSpeed = max(1, autoReadSpeed - 1)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(autoReadSpeed <= 1 ? Color.secondary.opacity(0.4) : Color.primary)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ReaderTactileButtonStyle())
+                    .disabled(autoReadSpeed <= 1)
+                    .accessibilityLabel("加快翻页速度")
+
+                    Rectangle()
+                        .fill(Color.primary.opacity(isEInkChrome ? 0.2 : 0.11))
+                        .frame(width: 0.5, height: 18)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(autoReadSpeed)")
+                            .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .readingNumericTransition()
+                        Text("秒 / 屏")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(minWidth: 108)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("每屏 \(autoReadSpeed) 秒")
+
+                    Rectangle()
+                        .fill(Color.primary.opacity(isEInkChrome ? 0.2 : 0.11))
+                        .frame(width: 0.5, height: 18)
+
+                    Button {
+                        autoReadSpeed = min(120, autoReadSpeed + 1)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(autoReadSpeed >= 120 ? Color.secondary.opacity(0.4) : Color.primary)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ReaderTactileButtonStyle())
+                    .disabled(autoReadSpeed >= 120)
+                    .accessibilityLabel("减慢翻页速度")
+                }
+                .background(
+                    ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+
+                HStack(spacing: 8) {
+                    ForEach(Self.autoReadSpeedPresets, id: \.seconds) { preset in
+                        let isSelected = autoReadSpeed == preset.seconds
+                        Button {
+                            autoReadSpeed = preset.seconds
+                        } label: {
+                            VStack(spacing: 1) {
+                                Text("\(preset.seconds)s")
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                Text(preset.label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .opacity(isSelected ? 0.85 : 0.72)
+                            }
+                            .foregroundStyle(isSelected ? ReadingTheme.onAccent : Color.primary.opacity(0.86))
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .background(
+                                isSelected
+                                    ? ReadingTheme.accentFill
+                                    : ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(isSelected ? ReadingTheme.selectionBorder : .clear, lineWidth: 0.75)
+                            }
+                        }
+                        .buttonStyle(ReaderTactileButtonStyle())
+                        .accessibilityLabel("\(preset.label)，\(preset.seconds) 秒")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Image(systemName: "hare")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
                     Slider(
                         value: Binding(
                             get: { Double(autoReadSpeed) },
@@ -1346,302 +1719,216 @@ struct ReaderView: View {
                         in: 1...120,
                         step: 1
                     )
-                } footer: {
-                    Text("数值表示自动阅读一屏所用的秒数，范围 1–120 秒。")
+                    .tint(ReadingTheme.accent)
+                    .accessibilityLabel("自动翻页速度")
+                    .accessibilityValue("\(autoReadSpeed) 秒每屏")
+
+                    Image(systemName: "tortoise")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
-                Section {
-                    Button("目录", systemImage: "list.bullet") {
-                        showsAutoReadControls = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showsTableOfContents = true }
-                    }
-                    Button("开始自动阅读", systemImage: "play.fill") {
-                        showsAutoReadControls = false
-                        startAutoReading()
-                    }
-                    Button("主菜单", systemImage: "menubar.rectangle") {
-                        showsAutoReadControls = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showsReaderMenu = true }
-                    }
-                    Button("停止自动阅读", systemImage: "stop.fill", role: .destructive) {
-                        isAutoReading = false
-                        showsAutoReadControls = false
-                    }
-                    Button("设置", systemImage: "gearshape") {
-                        showsAutoReadControls = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showsStyleControls = true }
-                    }
-                }
+
+                Text("数值越小翻页越快，表示自动阅读一屏所用的秒数（1–120 秒）。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .navigationTitle("自动阅读")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("继续阅读") { showsAutoReadControls = false }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        }
+    }
+
+    private var autoReadPrimaryActions: some View {
+        HStack(spacing: 10) {
+            if isAutoReading {
+                Button {
+                    activeSheet = nil
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("继续自动阅读")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundStyle(ReadingTheme.onAccent)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(
+                        ReadingTheme.accentFill,
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(ReadingTheme.selectionBorder, lineWidth: 0.75)
+                    }
                 }
+                .buttonStyle(ReaderTactileButtonStyle())
+
+                Button(role: .destructive) {
+                    isAutoReading = false
+                    activeSheet = nil
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("停止自动阅读")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundStyle(isEInkChrome ? Color.primary : Color.red)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(
+                        isEInkChrome
+                            ? ReaderChromePalette.cardBackground(isEInk: true)
+                            : Color.red.opacity(isNightChrome ? 0.18 : 0.10),
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(
+                                isEInkChrome ? Color.primary.opacity(0.28) : Color.red.opacity(0.26),
+                                lineWidth: 0.75
+                            )
+                    }
+                }
+                .buttonStyle(ReaderTactileButtonStyle())
+            } else {
+                Button {
+                    activeSheet = nil
+                    startAutoReading()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("开始自动阅读")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundStyle(ReadingTheme.onAccent)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(
+                        ReadingTheme.accentFill,
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(ReadingTheme.selectionBorder, lineWidth: 0.75)
+                    }
+                }
+                .buttonStyle(ReaderTactileButtonStyle())
             }
         }
-        .readingPresentationDetents([.medium])
+    }
+
+    private var autoReadShortcutCard: some View {
+        HStack(spacing: 8) {
+            autoReadShortcutButton("list.bullet", "目录") {
+                pendingSheetTransition = .tableOfContents
+                activeSheet = nil
+            }
+            autoReadShortcutButton("menubar.rectangle", "主菜单") {
+                pendingSheetTransition = .readerMenu
+                activeSheet = nil
+            }
+            autoReadShortcutButton("textformat.size", "外观") {
+                pendingSheetTransition = .sheet(.appearance)
+                activeSheet = nil
+            }
+            autoReadShortcutButton("gearshape", "设置") {
+                pendingSheetTransition = .sheet(.settings)
+                activeSheet = nil
+            }
+        }
+        .padding(10)
+        .background(
+            ReaderChromePalette.cardBackground(isEInk: isEInkChrome),
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(
+                    isEInkChrome ? Color.primary.opacity(0.22) : ReaderChromePalette.hairline,
+                    lineWidth: isEInkChrome ? 0.75 : 0.5
+                )
+        }
+        .shadow(
+            color: isEInkChrome ? .clear : Color.black.opacity(0.03),
+            radius: 10,
+            x: 0,
+            y: 3
+        )
+    }
+
+    private func autoReadShortcutButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Color.primary.opacity(0.88))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(
+                ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(ReaderTactileButtonStyle())
+        .accessibilityLabel(title)
+    }
+
+    private static let autoReadSpeedPresets: [(seconds: Int, label: String)] = [
+        (5, "极快"),
+        (10, "适中"),
+        (18, "舒适"),
+        (30, "慢读")
+    ]
+
+    private var autoReadPaceDescription: String {
+        switch autoReadSpeed {
+        case ...6: "快速 · \(autoReadSpeed)s/屏"
+        case 7...15: "适中 · \(autoReadSpeed)s/屏"
+        case 16...35: "舒适 · \(autoReadSpeed)s/屏"
+        default: "舒缓 · \(autoReadSpeed)s/屏"
+        }
     }
 
 
     private var styleControls: some View {
         ReadingNavigationStack {
-            appearanceOptions
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showsStyleControls = false }
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 14) {
+                    styleQuickLayoutCard
+                    styleBackgroundCard
+                    if showBrightness && !isEInkChrome {
+                        styleBrightnessCard
                     }
+                    stylePageAnimationCard
+                    styleTypographyCard
+                    styleAdvancedLayoutSection
                 }
-        }
-        .readingPresentationDetents([.medium])
-        .readingPresentationDragIndicator()
-    }
-
-    private var appearanceOptions: some View {
-        Form {
-            Section("快速排版") {
-                Button("默认排版", systemImage: "text.alignleft", action: applyDefaultLayout)
-                    .accessibilityIdentifier("reader.defaultLayout")
-                HStack(spacing: 12) {
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 28)
+            }
+            .background(ReaderChromePalette.sheetBackground(isEInk: isEInkChrome).ignoresSafeArea())
+            .readingScrollDismissesKeyboard()
+            .navigationTitle("阅读样式")
+            .navigationBarTitleDisplayMode(.inline)
+            .readerStyleNavigationBar(isEInk: isEInkChrome)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        fontSize = max(5, fontSize - 1)
+                        activeSheet = nil
                     } label: {
-                        Image(systemName: "textformat.size.smaller")
-                            .frame(width: 38, height: 32)
-                    }
-                    .readingSecondaryButtonStyle()
-
-                    VStack(spacing: 2) {
-                        Text("字号")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("\(Int(fontSize))")
-                            .font(.headline.monospacedDigit())
-                    }
-                    .frame(maxWidth: .infinity)
-
-                    Button {
-                        fontSize = min(50, fontSize + 1)
-                    } label: {
-                        Image(systemName: "textformat.size.larger")
-                            .frame(width: 38, height: 32)
-                    }
-                    .readingSecondaryButtonStyle()
-                }
-
-                HStack(spacing: 8) {
-                    Text("行距")
-                        .font(.subheadline)
-                    Spacer(minLength: 8)
-                    readerChoiceChip("紧凑", selected: lineSpacing <= 7) { lineSpacing = 6 }
-                    readerChoiceChip("标准", selected: lineSpacing > 7 && lineSpacing < 18) { lineSpacing = 8 }
-                    readerChoiceChip("宽松", selected: lineSpacing >= 18) { lineSpacing = 22 }
-                }
-                Toggle("两端对齐", isOn: $fullJustify)
-            }
-
-            Section("阅读背景") {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(ReaderStylePreset.legadoDefaults) { preset in
-                            let isSelected = resolvedStyle.id == preset.id && activeBackgroundImage == nil
-                            Button {
-                                useBackgroundImage = false
-                                theme = preset.id
-                            } label: {
-                                VStack(spacing: 6) {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color(uiColor: preset.background))
-                                        .frame(width: 54, height: 72)
-                                        .overlay {
-                                            Text("文字")
-                                                .font(.caption)
-                                                .foregroundStyle(Color(uiColor: preset.foreground))
-                                        }
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(
-                                                    Color(uiColor: preset.foreground).opacity(isSelected ? 0.4 : 0.12),
-                                                    lineWidth: isSelected ? 1.25 : 0.75
-                                                )
-                                        }
-                                        .overlay(alignment: .topTrailing) {
-                                            if isSelected {
-                                                Image(systemName: "checkmark")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundStyle(Color(uiColor: preset.foreground))
-                                                    .padding(6)
-                                            }
-                                        }
-                                    Text(preset.name)
-                                        .font(.caption2)
-                                        .foregroundStyle(isSelected ? .primary : .secondary)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(preset.name)
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        }
+                        Text("完成")
+                            .font(.system(size: 15, weight: .semibold))
                     }
                 }
-                Button("选择背景图片", systemImage: "photo") {
-                    backgroundError = nil
-                    showsBackgroundPicker = true
-                }
-                if backgroundImage != nil {
-                    HStack(spacing: 0) {
-                        Text("使用背景图片")
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                            .onTapGesture { useBackgroundImage.toggle() }
-                            .accessibilityHidden(true)
-                        Toggle("使用背景图片", isOn: $useBackgroundImage)
-                            .labelsHidden()
-                            .fixedSize()
-                    }
-                    Button("删除背景图片", systemImage: "trash", role: .destructive) {
-                        ReaderBackgroundStore.remove()
-                        backgroundImage = nil
-                        useBackgroundImage = false
-                    }
-                }
-                if let backgroundError {
-                    Text(backgroundError).font(.footnote).foregroundStyle(.red)
-                }
-            }
-
-            Section("文字") {
-                valueSlider("字号", value: $fontSize, range: 5...50, format: { "\(Int($0))" })
-                valueSlider("字间距", value: $letterSpacing, range: -0.5...0.5, step: 0.01, format: { String(format: "%.2f", $0) })
-                valueSlider("行间距", value: $lineSpacing, range: 0...50, format: { "\(Int($0))" })
-                valueSlider("段距", value: $paragraphSpacing, range: 0...50, format: { String(format: "%.1f", $0) })
-                Picker("字重", selection: $fontWeight) {
-                    Text("正常").tag(0)
-                    Text("粗体").tag(1)
-                    Text("细体").tag(2)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("段落缩进")
-                    TextField("请输入缩进字符", text: $paragraphIndent)
-                        .textInputAutocapitalization(.never)
-                        .accessibilityLabel("段落缩进字符")
-                    Text("控制每段开头的缩进，默认两个全角空格；清空后不缩进。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Button(fontPath.isEmpty ? "选择字体文件" : "更换字体文件", systemImage: "textformat") {
-                    showsFontImporter = true
-                }
-                if !fontPath.isEmpty {
-                    HStack {
-                        Text("当前字体")
-                        Spacer()
-                        Text(URL(fileURLWithPath: fontPath).lastPathComponent)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button("恢复默认字体", role: .destructive) { fontPath = "" }
-                }
-                if let fontError {
-                    Text(fontError).font(.footnote).foregroundStyle(.red)
-                }
-                Picker("下划线", selection: $underlineMode) {
-                    Text("关闭").tag(0)
-                    Text("实线").tag(1)
-                    Text("虚线").tag(2)
-                }
-            }
-
-            Section("章节标题") {
-                Picker("标题模式", selection: $titleMode) {
-                    Text("左对齐").tag(0)
-                    Text("居中").tag(1)
-                    Text("隐藏").tag(2)
-                }
-                .pickerStyle(.segmented)
-                valueSlider("标题字号增量", value: $titleSize, range: -10...30, format: { String(format: "%+.0f", $0) })
-                valueSlider("标题上间距", value: $titleTopSpacing, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("标题下间距", value: $titleBottomSpacing, range: 0...100, format: { "\(Int($0))" })
-            }
-
-            Section("翻页动画") {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(Self.pageAnimationChoices, id: \.0) { choice in
-                            Button {
-                                pageAnimation = choice.value
-                            } label: {
-                                VStack(spacing: 6) {
-                                    Image(systemName: choice.icon)
-                                        .font(.headline)
-                                    Text(choice.title)
-                                        .font(.caption2)
-                                }
-                                .foregroundStyle(pageAnimation == choice.value ? ReadingTheme.onAccent : Color.primary)
-                                .frame(width: 58, height: 54)
-                                .background(
-                                    pageAnimation == choice.value ? ReadingTheme.accentFill : Color.secondary.opacity(0.1),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                )
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(pageAnimation == choice.value ? ReadingTheme.selectionBorder : .clear, lineWidth: 1)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(pageAnimation == choice.value ? .isSelected : [])
-                        }
-                    }
-                }
-                Text(pageAnimation == 3
-                     ? "滚动模式连续滚动，点击中间区域打开菜单。"
-                     : "当前模式按整屏翻页；左右滑动翻页，点击中间区域打开菜单。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("正文边距") {
-                valueSlider("左边距", value: $paddingLeft, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("右边距", value: $paddingRight, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("上边距", value: $paddingTop, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("下边距", value: $paddingBottom, range: 0...100, format: { "\(Int($0))" })
-            }
-
-            Section("页眉页脚") {
-                Picker("页眉显示", selection: $headerMode) {
-                    Text("状态栏显示时隐藏").tag(0)
-                    Text("显示").tag(1)
-                    Text("隐藏").tag(2)
-                }
-                Picker("页脚显示", selection: $footerMode) {
-                    Text("显示").tag(0)
-                    Text("隐藏").tag(1)
-                }
-                tipPicker("页眉左", selection: $tipHeaderLeft)
-                tipPicker("页眉中", selection: $tipHeaderMiddle)
-                tipPicker("页眉右", selection: $tipHeaderRight)
-                tipPicker("页脚左", selection: $tipFooterLeft)
-                tipPicker("页脚中", selection: $tipFooterMiddle)
-                tipPicker("页脚右", selection: $tipFooterRight)
-                Toggle("页眉分隔线", isOn: $showHeaderLine)
-                Toggle("页脚分隔线", isOn: $showFooterLine)
-            }
-
-            Section("页眉边距") {
-                valueSlider("左边距", value: $headerPaddingLeft, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("右边距", value: $headerPaddingRight, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("上边距", value: $headerPaddingTop, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("下边距", value: $headerPaddingBottom, range: 0...100, format: { "\(Int($0))" })
-            }
-
-            Section("页脚边距") {
-                valueSlider("左边距", value: $footerPaddingLeft, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("右边距", value: $footerPaddingRight, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("上边距", value: $footerPaddingTop, range: 0...100, format: { "\(Int($0))" })
-                valueSlider("下边距", value: $footerPaddingBottom, range: 0...100, format: { "\(Int($0))" })
             }
         }
-        .navigationTitle("阅读样式")
-        .navigationBarTitleDisplayMode(.inline)
         .readingPhotoPicker(isPresented: $showsBackgroundPicker) { data in
             backgroundError = nil
             do {
@@ -1653,111 +1940,794 @@ struct ReaderView: View {
         } onError: { error in
             backgroundError = error.localizedDescription
         }
-        .fileImporter(
-            isPresented: $showsFontImporter,
-            allowedContentTypes: [.font, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            fontError = nil
-            do {
-                guard let source = try result.get().first else { return }
-                fontPath = try ReaderFontStore.install(from: source)
-            } catch {
+        .readingPresentationDetents([.medium, .large])
+        .readingPresentationDragIndicator()
+        .readerSheetAllowsInlineScrolling()
+        .readerStageBoundary()
+    }
+
+    private var styleQuickLayoutCard: some View {
+        ReaderStyleCard(
+            title: "快速排版",
+            detail: "\(Int(fontSize)) pt · \(lineSpacingPresetTitle)",
+            isEInk: isEInkChrome
+        ) {
+            HStack(spacing: 0) {
+                Button {
+                    fontSize = max(5, fontSize - 1)
+                } label: {
+                    Image(systemName: "textformat.size.smaller")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(fontSize <= 5 ? Color.secondary.opacity(0.4) : Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ReaderTactileButtonStyle())
+                .disabled(fontSize <= 5)
+                .accessibilityLabel("减小字号")
+
+                Rectangle()
+                    .fill(Color.primary.opacity(isEInkChrome ? 0.2 : 0.11))
+                    .frame(width: 0.5, height: 18)
+
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text("\(Int(fontSize))")
+                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .readingNumericTransition()
+                    Text("字号")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minWidth: 76)
+                .accessibilityElement(children: .combine)
+
+                Rectangle()
+                    .fill(Color.primary.opacity(isEInkChrome ? 0.2 : 0.11))
+                    .frame(width: 0.5, height: 18)
+
+                Button {
+                    fontSize = min(50, fontSize + 1)
+                } label: {
+                    Image(systemName: "textformat.size.larger")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(fontSize >= 50 ? Color.secondary.opacity(0.4) : Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ReaderTactileButtonStyle())
+                .disabled(fontSize >= 50)
+                .accessibilityLabel("增大字号")
+            }
+            .background(
+                ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 9)
+
+            ReaderStyleDivider(isEInk: isEInkChrome)
+
+            HStack(spacing: 10) {
+                Text("行距")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                ReaderStyleSegmentedPill(
+                    options: [
+                        .init(value: 0, title: "紧凑"),
+                        .init(value: 1, title: "标准"),
+                        .init(value: 2, title: "宽松")
+                    ],
+                    selectedValue: lineSpacingPresetIndex,
+                    isEInk: isEInkChrome
+                ) { preset in
+                    switch preset {
+                    case 0: lineSpacing = 6
+                    case 1: lineSpacing = 12
+                    default: lineSpacing = 22
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+
+            ReaderStyleDivider(isEInk: isEInkChrome)
+
+            HStack(spacing: 10) {
+                ReaderStyleIconBadge(systemName: "text.alignleft", isEInk: isEInkChrome)
+                Text("两端对齐")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                Toggle("两端对齐", isOn: $fullJustify)
+                    .labelsHidden()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+        }
+    }
+
+    private var styleBackgroundCard: some View {
+        ReaderStyleCard(
+            title: "阅读背景",
+            detail: activeBackgroundImage != nil ? "自定义图片" : resolvedStyle.name,
+            isEInk: isEInkChrome
+        ) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(ReaderStylePreset.legadoDefaults) { preset in
+                            let isSelected = resolvedStyle.id == preset.id && activeBackgroundImage == nil
+                            ReaderStylePresetSwatch(
+                                preset: preset,
+                                isSelected: isSelected,
+                                isEInk: isEInkChrome
+                            ) {
+                                useBackgroundImage = false
+                                palette.choose(preset.id)
+                            }
+                            .id(preset.id)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
+                }
+                .onAppear {
+                    if activeBackgroundImage == nil {
+                        proxy.scrollTo(resolvedStyle.id, anchor: .center)
+                    }
+                }
+            }
+
+            ReaderStyleDivider(isEInk: isEInkChrome)
+
+            Button {
+                backgroundError = nil
+                showsBackgroundPicker = true
+            } label: {
+                HStack(spacing: 12) {
+                    ReaderStyleIconBadge(systemName: "photo", isEInk: isEInkChrome)
+                    Text("选择背景图片")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    if let backgroundImage {
+                        Image(uiImage: backgroundImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 26, height: 26)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(ReaderChromePalette.hairline, lineWidth: 0.5)
+                            }
+                            .accessibilityHidden(true)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(ReaderTactileButtonStyle())
+            .accessibilityLabel("选择背景图片")
+
+            if backgroundImage != nil {
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                HStack(spacing: 12) {
+                    HStack(spacing: 12) {
+                        ReaderStyleIconBadge(systemName: "photo.fill", isEInk: isEInkChrome)
+                        Text("使用背景图片")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.primary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { useBackgroundImage.toggle() }
+                    .accessibilityHidden(true)
+
+                    Toggle("使用背景图片", isOn: $useBackgroundImage)
+                        .labelsHidden()
+                        .fixedSize()
+                }
+                .padding(.horizontal, 14)
+
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                Button(role: .destructive) {
+                    ReaderBackgroundStore.remove()
+                    backgroundImage = nil
+                    useBackgroundImage = false
+                } label: {
+                    HStack(spacing: 12) {
+                        ReaderStyleIconBadge(systemName: "trash", isDestructive: true, isEInk: isEInkChrome)
+                        Text("删除背景图片")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.red)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ReaderTactileButtonStyle())
+                .accessibilityLabel("删除背景图片")
+            }
+
+            if let backgroundError {
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                Text(backgroundError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            }
+        }
+    }
+
+    private var styleBrightnessCard: some View {
+        ReaderStyleCard(
+            title: "屏幕亮度",
+            detail: followsSystemBrightness ? "跟随系统" : "\(Int((readerBrightness * 100).rounded()))%",
+            isEInk: isEInkChrome
+        ) {
+            HStack(spacing: 10) {
+                Image(systemName: "sun.min")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+
+                Slider(value: readerBrightnessBinding, in: 0.05...1.0)
+                    .tint(ReadingTheme.accent)
+                    .accessibilityLabel("阅读亮度")
+
+                Image(systemName: "sun.max")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .accessibilityHidden(true)
+
+                Button {
+                    followsSystemBrightness = true
+                    storedReaderBrightness = 0
+                    UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
+                    readerBrightness = brightnessBeforeReading
+                } label: {
+                    Text("自动")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(followsSystemBrightness ? ReadingTheme.onAccent : Color.primary.opacity(0.85))
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 30)
+                        .background(
+                            followsSystemBrightness
+                                ? ReadingTheme.accentFill
+                                : ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            if followsSystemBrightness {
+                                Capsule().strokeBorder(ReadingTheme.selectionBorder, lineWidth: 0.75)
+                            }
+                        }
+                }
+                .buttonStyle(ReaderTactileButtonStyle())
+                .accessibilityLabel("跟随系统亮度")
+                .accessibilityAddTraits(followsSystemBrightness ? .isSelected : [])
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+    }
+
+    private var stylePageAnimationCard: some View {
+        ReaderStyleCard(
+            title: "翻页动画",
+            detail: Self.pageAnimationChoices.first(where: { $0.value == pageAnimation })?.title,
+            isEInk: isEInkChrome
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Self.pageAnimationChoices, id: \.0) { choice in
+                                pageAnimationOptionButton(choice, fixedWidth: 72)
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        ForEach(Self.pageAnimationChoices, id: \.0) { choice in
+                            pageAnimationOptionButton(choice, fixedWidth: nil)
+                        }
+                    }
+                }
+
+                Text(pageAnimation == 3
+                     ? "滚动模式连续滚动；左右滑动或点击左右三分之一区域翻页，点击中间区域打开菜单。"
+                     : "当前模式按整屏翻页；左右滑动或点击左右三分之一区域翻页，点击中间区域打开菜单。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+        }
+    }
+
+    private func pageAnimationOptionButton(
+        _ choice: (value: Int, title: String, icon: String),
+        fixedWidth: CGFloat?
+    ) -> some View {
+        let isSelected = pageAnimation == choice.value
+        return Button {
+            pageAnimation = choice.value
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: choice.icon)
+                    .font(.system(size: 16, weight: .medium))
+                Text(choice.title)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(isSelected ? ReadingTheme.onAccent : Color.primary.opacity(0.88))
+            .frame(maxWidth: fixedWidth == nil ? .infinity : nil)
+            .frame(width: fixedWidth, height: 58)
+            .background(
+                isSelected ? ReadingTheme.accentFill : ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isSelected ? ReadingTheme.selectionBorder : .clear, lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(ReaderTactileButtonStyle())
+        .accessibilityLabel(choice.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var styleTypographyCard: some View {
+        ReaderStyleCard(
+            title: "文字与字体",
+            detail: fontPath.isEmpty ? "系统默认" : URL(fileURLWithPath: fontPath).lastPathComponent,
+            isEInk: isEInkChrome
+        ) {
+            Button {
+                presentFontPicker()
+            } label: {
+                HStack(spacing: 12) {
+                    ReaderStyleIconBadge(systemName: "textformat", isEInk: isEInkChrome)
+                    Text(fontPath.isEmpty ? "选择字体文件" : "更换字体文件")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(ReaderTactileButtonStyle())
+            .disabled(isInstallingFont)
+            .accessibilityLabel(fontPath.isEmpty ? "选择字体文件" : "更换字体文件")
+
+            if isInstallingFont {
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在导入字体…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+
+            if !fontPath.isEmpty {
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                HStack(spacing: 10) {
+                    Text("当前字体")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Text(URL(fileURLWithPath: fontPath).lastPathComponent)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(ReaderChromePalette.controlWellColor(isEInk: isEInkChrome), in: Capsule())
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                Button(role: .destructive) {
+                    fontPath = ""
+                } label: {
+                    HStack(spacing: 12) {
+                        ReaderStyleIconBadge(systemName: "arrow.uturn.backward", isDestructive: true, isEInk: isEInkChrome)
+                        Text("恢复默认字体")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.red)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ReaderTactileButtonStyle())
+                .accessibilityLabel("恢复默认字体")
+            }
+
+            if let fontError {
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                Text(fontError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            }
+
+            ReaderStyleDivider(isEInk: isEInkChrome)
+
+            HStack(spacing: 10) {
+                Text("字重")
+                    .font(.system(size: 14, weight: .medium))
+                Spacer(minLength: 8)
+                ReaderStyleSegmentedPill(
+                    options: [
+                        .init(value: 0, title: "正常"),
+                        .init(value: 1, title: "粗体"),
+                        .init(value: 2, title: "细体")
+                    ],
+                    selectedValue: fontWeight,
+                    isEInk: isEInkChrome
+                ) { fontWeight = $0 }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+            ReaderStyleDivider(isEInk: isEInkChrome)
+
+            HStack(spacing: 10) {
+                Text("下划线")
+                    .font(.system(size: 14, weight: .medium))
+                Spacer(minLength: 8)
+                ReaderStyleSegmentedPill(
+                    options: [
+                        .init(value: 0, title: "关闭"),
+                        .init(value: 1, title: "实线"),
+                        .init(value: 2, title: "虚线")
+                    ],
+                    selectedValue: underlineMode,
+                    isEInk: isEInkChrome
+                ) { underlineMode = $0 }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+            ReaderStyleDivider(isEInk: isEInkChrome)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("段落缩进")
+                        .font(.system(size: 14, weight: .medium))
+                    Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        indentQuickChip("无", value: "")
+                        indentQuickChip("两格", value: "　　")
+                        indentQuickChip("四格", value: "　　　　")
+                    }
+                }
+                TextField("请输入缩进字符", text: $paragraphIndent)
+                    .font(.system(size: 14))
+                    .textInputAutocapitalization(.never)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .accessibilityLabel("段落缩进字符")
+                Text("控制每段开头的缩进，默认两个全角空格；清空后不缩进。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+
+            ReaderStyleDivider(isEInk: isEInkChrome)
+            ReaderStyleValueSlider(title: "字号", value: $fontSize, range: 5...50, isEInk: isEInkChrome) { "\(Int($0))" }
+            ReaderStyleDivider(isEInk: isEInkChrome)
+            ReaderStyleValueSlider(title: "字间距", value: $letterSpacing, range: -0.5...0.5, step: 0.01, isEInk: isEInkChrome) { String(format: "%.2f", $0) }
+            ReaderStyleDivider(isEInk: isEInkChrome)
+            ReaderStyleValueSlider(title: "行间距", value: $lineSpacing, range: 0...50, isEInk: isEInkChrome) { "\(Int($0))" }
+            ReaderStyleDivider(isEInk: isEInkChrome)
+            ReaderStyleValueSlider(title: "段距", value: $paragraphSpacing, range: 0...50, isEInk: isEInkChrome) { String(format: "%.1f", $0) }
+        }
+    }
+
+    private func indentQuickChip(_ title: String, value: String) -> some View {
+        let isSelected = paragraphIndent == value
+        return Button {
+            paragraphIndent = value
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? ReadingTheme.onAccent : .secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    isSelected
+                        ? ReadingTheme.accentFill
+                        : ReaderChromePalette.controlWellColor(isEInk: isEInkChrome),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(ReaderTactileButtonStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var styleAdvancedLayoutSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("高级版式")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .accessibilityAddTraits(.isHeader)
+
+            ReaderStyleCollapsibleCard(
+                title: "章节标题",
+                icon: "textformat.abc",
+                summary: titleModeSummary,
+                isEInk: isEInkChrome,
+                isExpanded: $expandsTitleStyle
+            ) {
+                HStack(spacing: 10) {
+                    Text("标题模式")
+                        .font(.system(size: 14, weight: .medium))
+                    Spacer(minLength: 8)
+                    ReaderStyleSegmentedPill(
+                        options: [
+                            .init(value: 0, title: "左对齐"),
+                            .init(value: 1, title: "居中"),
+                            .init(value: 2, title: "隐藏")
+                        ],
+                        selectedValue: titleMode,
+                        isEInk: isEInkChrome
+                    ) { titleMode = $0 }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "标题字号增量", value: $titleSize, range: -10...30, isEInk: isEInkChrome) { String(format: "%+.0f", $0) }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "标题上间距", value: $titleTopSpacing, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "标题下间距", value: $titleBottomSpacing, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+            }
+
+            ReaderStyleCollapsibleCard(
+                title: "正文边距",
+                icon: "arrow.up.left.and.arrow.down.right",
+                summary: "\(Int(paddingLeft)) · \(Int(paddingRight)) · \(Int(paddingTop)) · \(Int(paddingBottom))",
+                isEInk: isEInkChrome,
+                isExpanded: $expandsPageMargins
+            ) {
+                ReaderStyleValueSlider(title: "左边距", value: $paddingLeft, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "右边距", value: $paddingRight, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "上边距", value: $paddingTop, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "下边距", value: $paddingBottom, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+            }
+
+            ReaderStyleCollapsibleCard(
+                title: "页眉与页脚",
+                icon: "rectangle.split.1x2",
+                summary: headerFooterSummary,
+                isEInk: isEInkChrome,
+                isExpanded: $expandsHeaderFooter
+            ) {
+                stylePickerRow("页眉显示", selection: $headerMode) {
+                    Text("状态栏显示时隐藏").tag(0)
+                    Text("显示").tag(1)
+                    Text("隐藏").tag(2)
+                }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                stylePickerRow("页脚显示", selection: $footerMode) {
+                    Text("显示").tag(0)
+                    Text("隐藏").tag(1)
+                }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                tipPickerRow("页眉左", selection: $tipHeaderLeft)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                tipPickerRow("页眉中", selection: $tipHeaderMiddle)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                tipPickerRow("页眉右", selection: $tipHeaderRight)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                tipPickerRow("页脚左", selection: $tipFooterLeft)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                tipPickerRow("页脚中", selection: $tipFooterMiddle)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                tipPickerRow("页脚右", selection: $tipFooterRight)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                styleToggleRow("页眉分隔线", isOn: $showHeaderLine)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                styleToggleRow("页脚分隔线", isOn: $showFooterLine)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+
+                styleSubgroupLabel("页眉边距")
+                ReaderStyleValueSlider(title: "左边距", value: $headerPaddingLeft, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "右边距", value: $headerPaddingRight, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "上边距", value: $headerPaddingTop, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "下边距", value: $headerPaddingBottom, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+
+                styleSubgroupLabel("页脚边距")
+                ReaderStyleValueSlider(title: "左边距", value: $footerPaddingLeft, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "右边距", value: $footerPaddingRight, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "上边距", value: $footerPaddingTop, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                ReaderStyleValueSlider(title: "下边距", value: $footerPaddingBottom, range: 0...100, isEInk: isEInkChrome) { "\(Int($0))" }
+            }
+        }
+    }
+
+    private var lineSpacingPresetIndex: Int {
+        if lineSpacing <= 7 { return 0 }
+        if lineSpacing < 18 { return 1 }
+        return 2
+    }
+
+    private var lineSpacingPresetTitle: String {
+        switch lineSpacingPresetIndex {
+        case 0: "紧凑"
+        case 1: "标准"
+        default: "宽松"
+        }
+    }
+
+    private var titleModeSummary: String {
+        switch titleMode {
+        case 1: "居中"
+        case 2: "隐藏"
+        default: "左对齐"
+        }
+    }
+
+    private var headerFooterSummary: String {
+        let header = headerMode == 1 ? "页眉开" : (headerMode == 2 ? "页眉关" : "页眉自动")
+        let footer = footerMode == 0 ? "页脚开" : "页脚关"
+        return "\(header) · \(footer)"
+    }
+
+    private func styleSubgroupLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
+    }
+
+    private func styleToggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    private func stylePickerRow<SelectionValue: Hashable, Content: View>(
+        _ title: String,
+        selection: Binding<SelectionValue>,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            Picker(title, selection: selection, content: content)
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .tint(ReadingTheme.accent)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
+
+    private func tipPickerRow(_ title: String, selection: Binding<Int>) -> some View {
+        stylePickerRow(title, selection: selection) {
+            ForEach(Self.readerTipChoices, id: \.0) { value, name in
+                Text(name).tag(value)
+            }
+        }
+    }
+
+    private func presentFontPicker() {
+        guard !isInstallingFont else { return }
+        fontError = nil
+        // Present UIDocumentPickerViewController directly via UIKit using `.item`
+        // and multi-selection so Files enables all font files regardless of
+        // third-party UTI overrides and always offers an explicit "Open" action.
+        ReadingDocumentPickerPresenter.present(
+            contentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { files in
+            installPickedFonts(files)
+        }
+    }
+
+    private func installPickedFonts(_ files: [SecurityScopedImportURL]) {
+        guard !files.isEmpty else { return }
+        isInstallingFont = true
+        fontError = nil
+        Task {
+            let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
+                var installedName: String?
+                var lastError: Error?
+                for file in files {
+                    do {
+                        guard !file.isDirectory else { throw ReaderFontError.invalidFontFile }
+                        let data = try file.readData()
+                        let name = try ReaderFontStore.install(
+                            data: data,
+                            filename: file.url.lastPathComponent,
+                            sourceURL: file.url
+                        )
+                        if installedName == nil { installedName = name }
+                    } catch {
+                        lastError = error
+                    }
+                }
+                if let installedName { return .success(installedName) }
+                return .failure(lastError ?? ReaderFontError.invalidFontFile)
+            }.value
+            isInstallingFont = false
+            switch result {
+            case .success(let installed):
+                fontPath = installed
+                fontRevision &+= 1
+                fontError = nil
+            case .failure(let error):
                 fontError = error.localizedDescription
             }
         }
     }
 
-    private func updateDefaultTypography() {
-        guard defaultLayoutVersion < 3 else { return }
-        // Preserve the previous preset's 36-point line height when replacing
-        // the scaled system fallback with full-size PingFang.
-        if defaultLayoutVersion < 1, fontPath.isEmpty, fontSize == 20, fontWeight == 0,
-           letterSpacing == 0, lineSpacing == 12, paragraphSpacing == 10 {
-            lineSpacing = 8
-        }
-        if defaultLayoutVersion < 2, titleSize == 0 { titleSize = 6 }
-        if titleBottomSpacing == 0 { titleBottomSpacing = 32 }
-        defaultLayoutVersion = 3
-    }
-
-    private func applyDefaultLayout() {
-        defaultLayoutVersion = 3
-        fontSize = 20
-        fontPath = ""
-        fontWeight = 0
-        titleSize = 6
-        titleBottomSpacing = 32
-        letterSpacing = 0
-        lineSpacing = 8
-        paragraphSpacing = 10
-        paragraphIndent = "　　"
-        paddingLeft = 16
-        paddingRight = 16
-        paddingTop = 6
-        paddingBottom = 6
-        fullJustify = true
-        hideStatusBar = true
-        headerMode = 1
-        headerPaddingTop = 0
-        headerPaddingBottom = 10
-        headerPaddingLeft = 20
-        headerPaddingRight = 20
-        tipHeaderLeft = 1
-        tipHeaderMiddle = 0
-        tipHeaderRight = 0
-        showHeaderLine = false
-        footerMode = 0
-        footerPaddingTop = 6
-        footerPaddingBottom = 6
-        footerPaddingLeft = 20
-        footerPaddingRight = 20
-        tipFooterLeft = 6
-        tipFooterMiddle = 0
-        tipFooterRight = 8
-        showFooterLine = false
-    }
-
     private static let pageAnimationChoices: [(value: Int, title: String, icon: String)] = [
         (0, "覆盖", "rectangle.on.rectangle"),
         (1, "滑动", "rectangle.portrait.and.arrow.right"),
-        (2, "仿真", "book.pages"),
+        (2, "仿真", "book.closed"),
         (3, "滚动", "arrow.up.and.down"),
         (4, "无动画", "rectangle")
     ]
-
-    private func readerChoiceChip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(selected ? ReadingTheme.onAccent : Color.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(selected ? ReadingTheme.accentFill : Color.secondary.opacity(0.1), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(selected ? ReadingTheme.selectionBorder : .clear, lineWidth: 1)
-                }
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func valueSlider(
-        _ title: String,
-        value: Binding<Double>,
-        range: ClosedRange<Double>,
-        step: Double = 1,
-        format: @escaping (Double) -> String
-    ) -> some View {
-        VStack(spacing: 6) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text(format(value.wrappedValue)).monospacedDigit().foregroundStyle(.secondary)
-            }
-            Slider(value: value, in: range, step: step)
-        }
-    }
 
     private static let readerTipChoices: [(Int, String)] = [
         (0, "无"), (7, "书名"), (1, "标题"), (2, "时间"), (3, "电量"),
@@ -1765,27 +2735,15 @@ struct ReaderView: View {
         (6, "页数及进度"), (8, "时间及电量"), (9, "时间及电量%")
     ]
 
-    private func tipPicker(_ title: String, selection: Binding<Int>) -> some View {
-        Picker(title, selection: selection) {
-            ForEach(Self.readerTipChoices, id: \.0) { value, name in
-                Text(name).tag(value)
-            }
-        }
-    }
-
 
     private var clickActions: [Int] {
-        // Keep persisted action IDs stable; removed sync/page-turn actions become a no-op or menu.
+        // Keep persisted action IDs stable; the removed sync action becomes a no-op.
         [clickActionTL, clickActionTC, clickActionTR, clickActionML, 0, clickActionMR, clickActionBL, clickActionBC, clickActionBR]
-            .map {
-                if $0 == 12 { return -1 }
-                if $0 == 1 || $0 == 2 { return 0 }
-                return $0
-            }
+            .map { $0 == 12 ? -1 : $0 }
     }
 
     private static let tapActionChoices: [(Int, String)] = [
-        (-1, "无动作"), (0, "菜单"),
+        (-1, "无动作"), (0, "菜单"), (1, "下一页"), (2, "上一页"),
         (3, "下一章"), (4, "上一章"), (5, "朗读上一段"), (6, "朗读下一段"),
         (7, "添加书签"), (8, "编辑正文"), (9, "替换(启用/禁用)"), (10, "目录"),
         (11, "搜索正文"), (13, "暂停/继续朗读")
@@ -1828,7 +2786,7 @@ struct ReaderView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showsClickActionSettings = false }
+                    Button("完成") { activeSheet = nil }
                 }
             }
         }
@@ -1846,13 +2804,7 @@ struct ReaderView: View {
         default: $clickActionBR
         }
         return Binding(
-            get: {
-                switch binding.wrappedValue {
-                case 12: -1
-                case 1, 2: 0
-                default: binding.wrappedValue
-                }
-            },
+            get: { binding.wrappedValue == 12 ? -1 : binding.wrappedValue },
             set: { binding.wrappedValue = $0 }
         )
     }
@@ -1870,7 +2822,7 @@ struct ReaderView: View {
             showsReaderMenu = false
             editedContent = model.content
             contentEditError = nil
-            showsContentEditor = true
+            activeSheet = .editor
         case 9:
             showsReaderMenu = false
             stopSpeechForContentChange()
@@ -1881,120 +2833,21 @@ struct ReaderView: View {
             showsTableOfContents = true
         case 11:
             showsReaderMenu = false
-            showsContentSearch = true
+            activeSheet = .search
         case 13:
-            isAutoReading = false
-            configureSpeech()
-            if let engine = selectedHTTPEngine {
-                speech.pauseOrResumeHTTP(engine: engine, text: model.content, continuesAcrossChapters: true)
+            if speech.isSpeaking || speech.isPaused {
+                speech.togglePlaybackPause()
             } else {
-                speech.pauseOrResume(text: model.content, continuesAcrossChapters: true)
+                toggleSpeech()
             }
         default: break
         }
     }
 
 
-    private var quickAppearanceControls: some View {
-        VStack(spacing: 16) {
-            if showBrightness {
-                HStack(spacing: 10) {
-                    Text("亮度").font(.subheadline)
-                    Slider(value: readerBrightnessBinding, in: 0.05...1)
-                        .accessibilityLabel("阅读亮度")
-                    HStack(spacing: 6) {
-                        Text("随系统").font(.caption).accessibilityHidden(true)
-                        Toggle("跟随系统亮度", isOn: followsSystemBrightnessBinding)
-                            .labelsHidden()
-                            .fixedSize()
-                            .accessibilityIdentifier("reader.followSystemBrightness")
-                    }
-                }
-            }
-
-            HStack(spacing: 10) {
-                Text("字号").font(.subheadline)
-                HStack(spacing: 0) {
-                    Button { fontSize = max(5, fontSize - 1) } label: {
-                        Image(systemName: "minus").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("减小字号")
-                    .disabled(fontSize <= 5)
-                    Text("\(Int(fontSize))")
-                        .font(.headline.monospacedDigit())
-                        .frame(minWidth: 32)
-                        .accessibilityLabel("当前字号")
-                        .accessibilityValue("\(Int(fontSize))")
-                        .accessibilityIdentifier("reader.quickFontSize")
-                    Button { fontSize = min(50, fontSize + 1) } label: {
-                        Image(systemName: "plus").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("增大字号")
-                    .disabled(fontSize >= 50)
-                }
-                .background(Color.secondary.opacity(0.1), in: Capsule())
-                Spacer(minLength: 0)
-                Button("默认排版", action: applyDefaultLayout)
-                    .font(.caption)
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("reader.quickDefaultLayout")
-            }
-
-            HStack(spacing: 8) {
-                ForEach(["preset1", "night", "wechat", "preset2"], id: \.self) { id in
-                    let preset = ReaderStylePreset.resolve(id)
-                    let selected = resolvedStyle.id == id && activeBackgroundImage == nil
-                    Button {
-                        useBackgroundImage = false
-                        if id == "night", resolvedStyle.id != "night" {
-                            previousDayTheme = resolvedStyle.id
-                        }
-                        theme = id
-                    } label: {
-                        Circle()
-                            .fill(Color(uiColor: preset.background))
-                            .frame(width: 36, height: 36)
-                            .overlay {
-                                Circle().strokeBorder(Color.primary.opacity(selected ? 0.7 : 0.18), lineWidth: selected ? 2 : 0.75)
-                            }
-                            .overlay {
-                                if selected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(Color(uiColor: preset.foreground))
-                                }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .accessibilityLabel(preset.name)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .disabled(themeMode == "3")
-                }
-                Button {
-                    showsMoreAppearance = true
-                } label: {
-                    Text("更多外观")
-                        .font(.caption)
-                        .fixedSize()
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(Color.secondary.opacity(0.1), in: Capsule())
-                }
-                .accessibilityIdentifier("reader.moreAppearance")
-            }
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, 4)
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-    }
-
     private var readerSettings: some View {
         ReadingNavigationStack {
             Form {
-                Section {
-                    quickAppearanceControls
-                }
-
                 Section {
                     Toggle("两端对齐", isOn: $fullJustify)
                     Toggle("重新分段", isOn: Binding(
@@ -2007,15 +2860,15 @@ struct ReaderView: View {
                         }
                     ))
                     .accessibilityIdentifier("readerResegmentToggle")
-                    Button("编辑本章正文", systemImage: "square.and.pencil") {
+                    Button("编辑本章正文") {
                         editedContent = model.content
                         contentEditError = nil
-                        showsReaderSettings = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showsContentEditor = true }
+                        pendingSheetTransition = .sheet(.editor)
+                        activeSheet = nil
                     }
                     .disabled(!model.canEditContent || model.content.isEmpty)
-                    Button("重新获取本章", systemImage: "arrow.clockwise") {
-                        showsReaderSettings = false
+                    Button("重新获取本章") {
+                        activeSheet = nil
                         refreshCurrentChapter()
                     }
                     .disabled(model.isLoading || !model.canEditContent)
@@ -2027,6 +2880,10 @@ struct ReaderView: View {
                     }
                 }
 
+                Section("翻页与外观") {
+                    Toggle("音量键翻页", isOn: $volumePaging)
+                    Toggle("阅读配色与应用联动", isOn: palette.$linked)
+                }
                 Section("屏幕") {
                     Picker("屏幕方向", selection: $screenOrientation) {
                         Text("跟随系统").tag("0")
@@ -2042,11 +2899,21 @@ struct ReaderView: View {
                     }
                     Toggle("隐藏状态栏", isOn: $hideStatusBar)
                     Toggle("显示亮度调节", isOn: $showBrightness)
+                    Button("跟随系统亮度") {
+                        followsSystemBrightness = true
+                        storedReaderBrightness = 0
+                        UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
+                        readerBrightness = brightnessBeforeReading
+                    }
                 }
 
                 Section("朗读") {
-                    Picker("全局朗读引擎", selection: $appTTSEngine) {
+                    Picker("全局朗读引擎", selection: globalTTSEngineBinding) {
                         Text("系统 TTS").tag("")
+                        Text(EdgeSpeechSynthesizer.engineName).tag(EdgeSpeechSynthesizer.engineTag)
+                        if offlineInstallation.isInstalled {
+                            Text(OfflineSpeechSynthesizer.engineName).tag(OfflineSpeechSynthesizer.engineTag)
+                        }
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
@@ -2054,9 +2921,19 @@ struct ReaderView: View {
                     Picker("本书朗读引擎", selection: bookTTSEngineBinding) {
                         Text("跟随全局").tag("__global__")
                         Text("系统 TTS").tag("")
+                        Text(EdgeSpeechSynthesizer.engineName).tag(EdgeSpeechSynthesizer.engineTag)
+                        if offlineInstallation.isInstalled {
+                            Text(OfflineSpeechSynthesizer.engineName).tag(OfflineSpeechSynthesizer.engineTag)
+                        }
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
+                    }
+                    if activeTTSEngineTag == EdgeSpeechSynthesizer.engineTag {
+                        EdgeSpeechVoicePicker(selection: $edgeSpeechVoice)
+                    }
+                    if !offlineInstallation.isInstalled {
+                        OfflineSpeechModelControls(installation: offlineInstallation)
                     }
                     Picker("系统声音", selection: $systemTTSVoice) {
                         Text("系统默认中文声音").tag("")
@@ -2070,13 +2947,27 @@ struct ReaderView: View {
                     Toggle("按页朗读", isOn: $readAloudByPage)
                     Toggle("流式播放在线音频", isOn: $streamReadAloudAudio)
                     Toggle("朗读时保持亮屏", isOn: $readAloudWakeLock)
+                    Toggle("导航/提示中断后自动续播", isOn: $ttsResumeAfterInterruption)
                     Toggle("忽略音频焦点", isOn: $ignoreAudioFocus)
                     Toggle("忽略焦点时仍在来电时暂停", isOn: $pauseReadAloudWhilePhoneCalls)
                         .disabled(!ignoreAudioFocus)
                     Toggle("媒体上一首/下一首切换章节", isOn: $mediaButtonPerNext)
-                    Stepper("默认定时：\(ttsTimer) 分钟", value: $ttsTimer, in: 0...180)
+                    Stepper("按时间定时：\(ttsTimer) 分钟", value: $ttsTimer, in: 0...180)
+                    Picker("按章节定时停止", selection: $ttsChapterTimer) {
+                        Text("关闭").tag(0)
+                        Text("读完本章停止").tag(1)
+                        Text("读完 2 章停止").tag(2)
+                        Text("读完 3 章停止").tag(3)
+                        Text("读完 5 章停止").tag(5)
+                        Text("读完 10 章停止").tag(10)
+                    }
                     if speechTimerRemaining > 0 {
                         Text("本次朗读还剩 \(speechTimerRemaining) 分钟")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if speechChaptersRemaining > 0 {
+                        Text("将在读完剩余 \(speechChaptersRemaining) 章后自动停止")
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -2086,13 +2977,13 @@ struct ReaderView: View {
                 }
 
                 Section("操作") {
-                    Button("自动阅读设置", systemImage: "play.circle") {
-                        showsReaderSettings = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showsAutoReadControls = true }
+                    Button("自动阅读设置") {
+                        pendingSheetTransition = .sheet(.autoRead)
+                        activeSheet = nil
                     }
-                    Button("点击区域设置", systemImage: "square.grid.3x3") {
-                        showsReaderSettings = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showsClickActionSettings = true }
+                    Button("点击区域设置") {
+                        pendingSheetTransition = .sheet(.clickActions)
+                        activeSheet = nil
                     }
                 }
             }
@@ -2101,10 +2992,9 @@ struct ReaderView: View {
             .alert("阅读设置未保存", isPresented: readerSettingErrorPresented(inSettings: true)) {
                 Button("好", role: .cancel) { readerSettingSaveError = nil }
             } message: { Text(readerSettingSaveError ?? "") }
-            .readingNavigationDestination(isPresented: $showsMoreAppearance) { appearanceOptions }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showsReaderSettings = false }
+                    Button("完成") { activeSheet = nil }
                 }
             }
         }
@@ -2130,7 +3020,7 @@ struct ReaderView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showsContentEditor = false }
+                    Button("取消") { activeSheet = nil }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button("重置") { refreshEditorFromSource() }
@@ -2144,7 +3034,7 @@ struct ReaderView: View {
     private func refreshCurrentChapter() {
         stopSpeechIfNeeded()
         Task {
-            await model.load(rules: replaceRules.rules, forceRefresh: true, prefetchNextChapter: pageAnimation != 3)
+            await model.load(rules: replaceRules.rules, forceRefresh: true)
             readerPosition = min(readerPosition, model.content.utf16.count)
         }
     }
@@ -2152,7 +3042,7 @@ struct ReaderView: View {
     private func refreshEditorFromSource() {
         contentEditError = nil
         Task {
-            await model.load(rules: replaceRules.rules, forceRefresh: true, prefetchNextChapter: pageAnimation != 3)
+            await model.load(rules: replaceRules.rules, forceRefresh: true)
             editedContent = model.content
             if let error = model.diagnostics.first(where: { $0.severity == .error }) {
                 contentEditError = error.message
@@ -2166,7 +3056,7 @@ struct ReaderView: View {
             do {
                 try await model.saveEditedContent(editedContent)
                 readerPosition = min(readerPosition, editedContent.utf16.count)
-                showsContentEditor = false
+                if activeSheet == .editor { activeSheet = nil }
             } catch {
                 contentEditError = error.localizedDescription
             }
@@ -2175,152 +3065,114 @@ struct ReaderView: View {
 
 
     private var tableOfContents: some View {
+        ReaderTableOfContents(
+            directory: model.directory, hierarchy: model.epubHierarchy, currentIndex: model.currentIndex, bookTitle: book.name,
+            bookURL: model.book.bookUrl, sourceID: model.onlineSourceID, configuration: model.chapterConfiguration,
+            cache: model.chapterCache, descending: $tocDescending, collapsed: $collapsedEPUBEntries
+        ) { index in
+            if index != model.currentIndex { navigate(to: index) }
+            showsTableOfContents = false
+        }
+    }
+
+    private var usesCloudProgress: Bool {
+        syncReadingProgress && model.onlineSourceID != nil && model.imageSource.bookSourceType == 0 && library.contains(book)
+    }
+
+    private var currentCloudPosition: BookProgress? {
+        guard model.hasLoadedCurrentChapter, model.currentChapterError == nil, let chapter = model.currentChapter else { return nil }
+        let stored = library.books.first { $0.id == book.id } ?? book
+        var value = BookProgress(book: stored)
+        if value.durChapterIndex != model.currentIndex || value.durChapterPos != readerPosition || value.durChapterTime == 0 {
+            value.durChapterTime = Int64(Date().timeIntervalSince1970 * 1000)
+        }
+        value.durChapterIndex = model.currentIndex
+        value.durChapterTitle = chapter.title
+        value.durChapterPos = max(0, readerPosition)
+        value.epubLocation = nil
+        return value
+    }
+
+    private func checkCloudOnExit() {
+        if usesCloudProgress, cloud.conflict == nil, let local = currentCloudPosition { cloud.check(local) }
+    }
+
+    private func progressLabel(_ value: BookProgress) -> String {
+        let date = Date(timeIntervalSince1970: Double(value.durChapterTime) / 1000)
+        return (value.durChapterTitle ?? "章节序号 \(value.durChapterIndex)") + " · 章内位置 \(value.durChapterPos)\n" + date.formatted(date: .abbreviated, time: .standard)
+    }
+
+    private var cloudProgressSheet: some View {
         ReadingNavigationStack {
-            ScrollViewReader { proxy in
-                VStack(spacing: 0) {
-                    HStack {
-                        Label("已缓存 \(tocCachedChapterCount)/\(tocReadableChapterCount) 章", systemImage: "arrow.down.circle")
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("reader.toc.cachedSummary")
-                        Spacer()
-                        Button("定位当前") {
-                            if let chapter = model.currentChapter { proxy.scrollTo(chapter.id, anchor: .center) }
+            List {
+                if cloud.busy { ProgressView("正在同步") }
+                if !cloud.status.isEmpty { Text(cloud.status) }
+                if let choice = cloud.conflict, let local = currentCloudPosition {
+                    Section("本机") {
+                        Text(progressLabel(local))
+                        Button("保留本机位置并上传") { cloud.keepLocal(local) }.disabled(cloud.busy)
+                    }
+                    Section("云端") {
+                        Text(progressLabel(choice.remote.progress))
+                        if let target = choice.remote.progress.destination(in: model.chapters) {
+                            Button("从云端位置继续") {
+                                var accepted = choice.remote.progress
+                                accepted.durChapterIndex = target.index
+                                accepted.durChapterTitle = model.chapters[target.index].title
+                                guard cloud.accept(accepted) else { cloud.check(local); return }
+                                navigate(to: target.index, position: target.position, remembering: false)
+                                returnPoint = nil
+                                activeSheet = nil
+                            }.disabled(cloud.busy)
+                        } else { Text("本机目录没有对应章节，请先更新目录或检查书源。") }
+                    }
+                }
+                Button("重新检查") { if let local = currentCloudPosition { cloud.check(local) } }.disabled(cloud.busy)
+            }
+            .navigationTitle("跨设备续读")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { activeSheet = nil } } }
+        }
+    }
+
+    private var purificationSheet: some View {
+        ReadingNavigationStack {
+            List {
+                let changePreviews = model.changePreviews
+                if !model.hasLoadedCurrentChapter { ProgressView("正在读取章节") }
+                else if changePreviews.isEmpty { Text(model.usesReplaceRules ? "本章没有规则改动文字" : "本书尚未开启净化") }
+                ForEach(replaceRules.rules.filter { rule in changePreviews.contains { $0.ruleID == rule.id } }) { rule in
+                    DisclosureGroup(rule.name) {
+                        ForEach(Array(changePreviews.filter { $0.ruleID == rule.id }.enumerated()), id: \.offset) { _, sample in
+                            Text(sample.isTitle ? "标题" : "正文").font(.caption)
+                            Text("原文　" + sample.before)
+                            Text("替换后　" + (sample.after.isEmpty ? "（空）" : sample.after))
                         }
-                        .accessibilityIdentifier("reader.toc.current")
-                    }
-                    .font(.caption)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
-                    if model.cacheTotal > 0 { tocCacheProgress }
-                    List {
-                        Section {
-                            ForEach(tocChapters) { entry in
-                                let chapter = entry.chapter
-                                if chapter.isVolume {
-                                    Label(chapter.title, systemImage: "books.vertical.fill")
-                                        .font(.headline)
-                                        .foregroundStyle(ReadingTheme.accent)
-                                        .padding(.vertical, 4)
-                                        .listRowBackground(ReadingTheme.accent.opacity(0.07))
-                                } else {
-                                    let isCurrent = chapter.id == model.currentChapter?.id
-                                    let isCached = model.isChapterCached(chapter)
-                                    Button {
-                                        stopSpeechIfNeeded()
-                                        saveProgress(immediate: true)
-                                        readerJumpPosition = nil
-                                        model.select(index: entry.index)
-                                        readerPosition = 0
-                                        showsTableOfContents = false
-                                    } label: {
-                                        ReaderTOCChapterLabel(title: chapter.title, number: entry.number,
-                                            isCurrent: isCurrent, isCached: isCached,
-                                            progress: isCurrent ? chapterProgress : 0)
-                                            .equatable()
-                                    }
-                                    .buttonStyle(.plain)
-                                    .listRowBackground(isCurrent ? ReadingTheme.accent.opacity(0.08) : Color.clear)
-                                    .id(chapter.id)
-                                    .accessibilityIdentifier("reader.toc.chapter.\(chapter.url)")
-                                    .accessibilityValue(isCached ? "已缓存" : "未缓存")
-                                }
-                            }
-                        } header: {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(book.name).font(.headline).lineLimit(1)
-                                    Spacer()
-                                    Text("\(tocReadableChapterCount) 章")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                ProgressView(value: chapterProgress).tint(ReadingTheme.accent)
-                                Text("第 \(max(model.currentIndex + 1, 1)) 章 · \(Int(chapterProgress * 100))%")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            .textCase(nil)
-                            .padding(.vertical, 4)
-                        }
-                    }
-                    .listStyle(.insetGrouped)
-                    .accessibilityIdentifier("reader.toc.list")
-                }
-                .navigationTitle("目录")
-                .navigationBarTitleDisplayMode(.inline)
-                .searchable(text: $tocSearch, prompt: "搜索章节")
-                .task {
-                    await model.refreshCachedChapters()
-                    guard !Task.isCancelled, tocSearch.isEmpty, let chapter = model.currentChapter else { return }
-                    proxy.scrollTo(chapter.id, anchor: .center)
-                }
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("关闭") { showsTableOfContents = false } }
-                    ToolbarItem(placement: .topBarTrailing) { tocCacheMenu }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(tocDescending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") { tocDescending.toggle() }
+                        Button("仅在本书停用") { changeBookRule(rule.id, disabled: true) }
                     }
                 }
-                .sheet(isPresented: $showsCacheManagement, onDismiss: {
-                    Task { await model.refreshCachedChapters() }
-                }) { readerCacheManagement }
-            }
-        }
-        .readingPresentationDetents([.medium, .large])
-        .readingPresentationDragIndicator()
-    }
-
-    private var tocCacheProgress: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(model.isCaching ? "正在缓存" : (model.cacheCompleted < model.cacheTotal ? "缓存已停止" : "缓存任务结束"))
-                Spacer()
-                Text("\(model.cacheCompleted)/\(model.cacheTotal)").monospacedDigit()
-                if model.isCaching {
-                    Button("停止缓存", role: .destructive) { model.cancelCaching() }
-                        .accessibilityIdentifier("reader.toc.cacheStop")
+                if !library.contains(book) {
+                    Text("本书尚未加入书架，规则开关仅在本次阅读生效。").font(.footnote)
+                }
+                let disabled = replaceRules.rules.filter { book.readConfig?.disabledReplaceRuleIDs?.contains($0.id) == true }
+                if !disabled.isEmpty {
+                    Section("本书已停用") {
+                        ForEach(disabled) { rule in Button("恢复「\(rule.name)」") { changeBookRule(rule.id, disabled: false) } }
+                    }
                 }
             }
-            .font(.subheadline)
-            if model.isCaching {
-                ProgressView(value: Double(model.cacheCompleted), total: Double(max(model.cacheTotal, 1)))
-            }
-            Text("成功 \(model.cacheSucceeded) 章 · 失败 \(model.cacheFailed) 章")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(model.cacheFailed > 0 ? Color.orange : Color.secondary)
-                .accessibilityIdentifier("reader.toc.cacheResult")
-            if let error = model.cacheError {
-                Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
+            .navigationTitle("本章净化")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { activeSheet = nil } } }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
     }
 
-    private var tocReadableChapterCount: Int {
-        model.chapters.filter { !$0.isVolume }.count
-    }
-
-    private var tocCachedChapterCount: Int {
-        model.chapters.filter { !$0.isVolume && model.isChapterCached($0) }.count
-    }
-
-    private var tocCacheMenu: some View {
-        Menu {
-            if model.canEditContent {
-                Button("缓存接下来 10 章", systemImage: "arrow.down.circle") { model.cacheNextTen() }
-                    .disabled(model.chapters.isEmpty || model.isCaching)
-                Button("缓存剩余章节", systemImage: "square.and.arrow.down.on.square") { model.cacheRemaining() }
-                    .disabled(model.chapters.isEmpty || model.isCaching)
-                if model.isCaching {
-                    Button("停止缓存", systemImage: "stop.circle", role: .destructive) { model.cancelCaching() }
-                }
-                Divider()
-            }
-            Button("缓存管理", systemImage: "internaldrive") { showsCacheManagement = true }
-        } label: {
-            Text("缓存")
+    private func changeBookRule(_ id: Int64, disabled: Bool) {
+        stopSpeechForContentChange()
+        let updated = model.setRule(id, disabled: disabled, position: readerPosition)
+        saveReaderSetting(updated) { config in
+            var ids = config.disabledReplaceRuleIDs ?? []
+            if disabled { ids.insert(id) } else { ids.remove(id) }
+            config.disabledReplaceRuleIDs = ids.isEmpty ? nil : ids
         }
-        .accessibilityIdentifier("reader.toc.cacheMenu")
     }
 
     private var contentSearchSheet: some View {
@@ -2333,10 +3185,8 @@ struct ReaderView: View {
                 } else {
                     List(contentSearchResults) { paragraph in
                         Button {
-                            readerPosition = paragraph.id
-                            readerJumpPosition = nil
-                            DispatchQueue.main.async { readerJumpPosition = paragraph.id }
-                            showsContentSearch = false
+                            navigate(to: model.currentIndex, position: paragraph.id)
+                            activeSheet = nil
                         } label: {
                             Text(paragraph.text)
                                 .foregroundStyle(.primary)
@@ -2346,12 +3196,22 @@ struct ReaderView: View {
                     }
                 }
             }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    NavigationLink("全书") {
+                        LibraryPassageView(current: .init(book: book, chapters: model.chapters)) { index, position in
+                            navigate(to: index, position: position)
+                            activeSheet = nil
+                        }
+                    }
+                }
+            }
             .navigationTitle("正文搜索")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $contentSearchQuery, prompt: "搜索本章")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showsContentSearch = false }
+                    Button("关闭") { activeSheet = nil }
                 }
             }
         }
@@ -2361,29 +3221,6 @@ struct ReaderView: View {
         let query = contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return [] }
         return model.paragraphs.filter { $0.text.localizedCaseInsensitiveContains(query) }
-    }
-
-    private var tocChapters: [ReaderTOCEntry] {
-        let query = tocSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        var number = 0
-        let entries = model.chapters.enumerated().compactMap { index, chapter -> ReaderTOCEntry? in
-            if !chapter.isVolume { number += 1 }
-            guard query.isEmpty || chapter.title.localizedCaseInsensitiveContains(query) else { return nil }
-            return ReaderTOCEntry(chapter: chapter, index: index, number: number)
-        }
-        return tocDescending ? Array(entries.reversed()) : entries
-    }
-
-
-    private var readerCacheManagement: some View {
-        ReadingNavigationStack {
-            CacheManagementView()
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { showsCacheManagement = false }
-                    }
-                }
-        }
     }
 
     private var bookmarksSheet: some View {
@@ -2418,47 +3255,69 @@ struct ReaderView: View {
             }
             .navigationTitle("书签")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showsBookmarks = false } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { activeSheet = nil } } }
         }
     }
 
-    private var bookmarkSaved: Bool {
+    private var currentBookmarks: [Bookmark] {
         let page = currentPage - 1
         let range = pageAnimation != 3 && readerPageRanges.indices.contains(page) ? readerPageRanges[page] : nil
-        return !model.bookmarks(at: readerPosition, in: activity.bookmarks, pageRange: range).isEmpty
+        return model.bookmarks(at: readerPosition, in: activity.bookmarks, pageRange: range)
     }
 
     private func addBookmark() {
-        guard !isSavingBookmark, !bookmarkSaved, let chapter = model.currentChapter else { return }
+        guard currentBookmarks.isEmpty, model.hasLoadedCurrentChapter, let chapter = model.currentChapter else { return }
         let currentBook = book
         let position = readerPosition
         let content = model.content
+        saveBookmarkChange {
+            await activity.addBookmark(book: currentBook, chapter: chapter, position: position, content: content)
+        }
+    }
+
+    private func removeBookmarks(_ bookmarks: [Bookmark]) {
+        saveBookmarkChange { await activity.removeBookmarks(bookmarks) }
+    }
+
+    private func saveBookmarkChange(_ change: @escaping @MainActor () async -> Void) {
+        guard !isSavingBookmark else { return }
         isSavingBookmark = true
         Task {
             defer { isSavingBookmark = false }
-            await activity.addBookmark(
-                book: currentBook,
-                chapter: chapter,
-                position: position,
-                content: content
-            )
+            await change()
         }
     }
 
     private func jump(to bookmark: Bookmark) {
         guard let index = bookmark.resolvedChapterIndex(in: model.chapters) else { return }
-        stopSpeechIfNeeded()
-        saveProgress(immediate: true)
-        model.select(index: index, position: bookmark.chapterPosition)
-        readerPosition = bookmark.chapterPosition
-        readerJumpPosition = nil
-        showsBookmarks = false
+        navigate(to: index, position: bookmark.chapterPosition)
+        activeSheet = nil
     }
 
 
-    private func saveProgress(immediate: Bool = false) {
-        guard let chapter = model.currentChapter else { return }
-        let position = readerPosition
+    private func navigate(to index: Int, position: Int = 0, remembering: Bool = true) {
+        guard model.chapters.indices.contains(index), !model.chapters[index].isVolume else { return }
+        let target = max(0, position)
+        let currentPosition = model.hasLoadedCurrentChapter ? readerPosition : model.requestedPosition
+        guard index != model.currentIndex || target != currentPosition else { return }
+        if remembering, returnPoint == nil, let chapter = model.currentChapter { returnPoint = (chapter, currentPosition) }
+        stopSpeechForContentChange()
+        saveProgress(immediate: true)
+        readerJumpPosition = nil
+        readerPosition = target
+        if index != model.currentIndex || !model.hasLoadedCurrentChapter {
+            model.select(index: index, position: target)
+        } else {
+            let generation = model.chapterLoadGeneration
+            DispatchQueue.main.async {
+                if model.chapterLoadGeneration == generation { readerJumpPosition = target }
+            }
+        }
+    }
+
+    private func saveProgress(immediate: Bool = false, at boundary: Int? = nil) {
+        guard model.hasLoadedCurrentChapter, let chapter = model.currentChapter else { return }
+        let position = boundary ?? readerPosition
         let currentBook = book
         progressSaveGeneration &+= 1
         progressSaveTask?.cancel()
@@ -2472,21 +3331,23 @@ struct ReaderView: View {
 
     private func stopSpeechIfNeeded() {
         speechStartGeneration &+= 1
-        if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
-    }
-
-    private func stopSpeechForContentChange() {
-        speechStartGeneration &+= 1
-        resumesSpeechAfterChapterLoad = false
+        startsSpeechFromEPUB = false
+        pendingPageSpeechPosition = nil
+        speech.onPlaybackUnitFinished = nil
         speech.stop()
         speechTimerTask?.cancel()
         speechTimerRemaining = 0
+        speechChaptersRemaining = 0
+    }
+
+    private func stopSpeechForContentChange() {
+        stopSpeechIfNeeded()
         isAutoReading = false
     }
 
     private func restartSpeechAfterReaderLayoutChange() {
         readerPageRanges = []
-        guard speech.isSpeaking || speech.isPaused else { return }
+        guard model.hasLoadedCurrentChapter, speech.isSpeaking || speech.isPaused || pendingPageSpeechPosition != nil else { return }
         speechStartGeneration &+= 1
         speech.stop()
         configureSpeech()
@@ -2495,44 +3356,74 @@ struct ReaderView: View {
 
     private func toggleSpeech() {
         isAutoReading = false
-        configureSpeech()
-        if speech.isSpeaking || speech.isPaused {
-            speechStartGeneration &+= 1
-            speech.stop()
-            speechTimerTask?.cancel()
-            speechTimerRemaining = 0
+        if speech.isPaused {
+            speech.togglePlaybackPause()
             return
         }
+        configureSpeech()
+        if speech.isSpeaking || pendingPageSpeechPosition != nil {
+            stopSpeechIfNeeded()
+            return
+        }
+        speechChaptersRemaining = ttsChapterTimer
         scheduleSpeechTimer()
         startConfiguredSpeech()
     }
 
-    private func startConfiguredSpeech() {
-        guard !model.hasImageContent else { return }
-        if readAloudByPage {
-            guard !readerPageRanges.isEmpty else {
-                guard !model.content.isEmpty else { return }
-                let generation = speechStartGeneration
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    guard generation == speechStartGeneration,
-                          readAloudByPage,
-                          !speech.isSpeaking,
-                          !speech.isPaused else { return }
-                    startConfiguredSpeech()
-                }
-                return
-            }
-            let pageIndex = readerPageRanges.firstIndex { readerPosition < NSMaxRange($0) }
-                ?? max(readerPageRanges.count - 1, 0)
-            speechPageIndex = pageIndex
-            speakPage(at: pageIndex, from: readerPosition)
+    private func resumePageSpeechAfterLayout() {
+        guard let position = pendingPageSpeechPosition else { return }
+        if speech.isSpeaking || speech.isPaused {
+            speech.continueWhenReady { startConfiguredSpeech(from: position) }
+        } else {
+            startConfiguredSpeech(from: position)
+        }
+    }
+
+    private func startConfiguredSpeech(from position: Int? = nil) {
+        guard !model.hasImageContent, !model.content.isEmpty else {
+            stopSpeechIfNeeded()
             return
         }
-        let start = model.paragraphs.lastIndex(where: { $0.id <= readerPosition }) ?? 0
+        let startPosition = position ?? readerPosition
+        pendingPageSpeechPosition = nil
+        let generation = model.chapterLoadGeneration
+        let chapter = model.currentIndex
+        let byPage = readAloudByPage
+        let content = model.content
+        speech.onPlaybackUnitFinished = {
+            guard generation == model.chapterLoadGeneration, chapter == model.currentIndex, content == model.content else {
+                stopSpeechIfNeeded()
+                return
+            }
+            if byPage { continueSpeechToNextPage() }
+            else { continueSpeechToNextChapter() }
+        }
+        if byPage {
+            // The next chapter can start before UIKit has laid out its pages.
+            speechPageRanges = position == nil && !readerPageRanges.isEmpty
+                ? readerPageRanges : readerTextConfiguration.speechPageRanges(viewport: readerViewport)
+            guard !speechPageRanges.isEmpty else {
+                pendingPageSpeechPosition = startPosition
+                return
+            }
+            let pageIndex = speechPageRanges.firstIndex { startPosition < NSMaxRange($0) }
+                ?? max(speechPageRanges.count - 1, 0)
+            speechPageIndex = pageIndex
+            speakPage(at: pageIndex, from: startPosition)
+            return
+        }
+        let start = model.paragraphs.lastIndex(where: { $0.id <= startPosition }) ?? 0
         let text = model.paragraphs.indices.contains(start)
             ? model.paragraphs[start...].map(\.text).joined(separator: "\n")
             : model.content
-        if let engine = selectedHTTPEngine {
+        if let engine = selectedSynthesisEngine {
+            speech.speakSynthesized(
+                engine,
+                text: text,
+                continuesAcrossChapters: true,
+                segmentIndexOffset: start
+            )
+        } else if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
                 text: text,
@@ -2546,19 +3437,31 @@ struct ReaderView: View {
     }
 
     private func speakPage(at index: Int, from position: Int? = nil) {
-        guard readerPageRanges.indices.contains(index) else {
+        guard speechPageRanges.indices.contains(index) else {
             continueSpeechToNextChapter()
             return
         }
-        let range = readerPageRanges[index]
+        let range = speechPageRanges[index]
+        guard NSMaxRange(range) <= model.content.utf16.count else {
+            stopSpeechIfNeeded()
+            return
+        }
         let start = min(max(position ?? range.location, range.location), NSMaxRange(range))
         let pageRange = NSRange(location: start, length: max(NSMaxRange(range) - start, 0))
         guard pageRange.length > 0 else {
             continueSpeechToNextPage()
             return
         }
-        let pageText = (model.content as NSString).substring(with: pageRange)
-        if let engine = selectedHTTPEngine {
+        let pageText = ChapterInlineMedia(model.content).textForReading(model.content as NSString, range: pageRange)
+        if pageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continueSpeechToNextPage(); return }
+        if let engine = selectedSynthesisEngine {
+            speech.speakSynthesized(
+                engine,
+                text: pageText,
+                continuesAcrossChapters: true,
+                segmentIndexOffset: 0
+            )
+        } else if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
                 text: pageText,
@@ -2571,20 +3474,28 @@ struct ReaderView: View {
     }
 
     private func continueSpeechToNextPage() {
-        guard readAloudByPage, readerPageRanges.indices.contains(speechPageIndex) else {
+        guard readAloudByPage, speechPageRanges.indices.contains(speechPageIndex) else {
             continueSpeechToNextChapter()
             return
         }
-        readerPosition = NSMaxRange(readerPageRanges[speechPageIndex])
-        guard readerPageRanges.indices.contains(speechPageIndex + 1) else {
+        readerPosition = NSMaxRange(speechPageRanges[speechPageIndex])
+        guard speechPageRanges.indices.contains(speechPageIndex + 1) else {
             continueSpeechToNextChapter()
             return
         }
         speechPageIndex += 1
-        let nextPosition = readerPageRanges[speechPageIndex].location
+        let nextPage = speechPageIndex
+        let nextPosition = speechPageRanges[nextPage].location
+        let chapterGeneration = model.chapterLoadGeneration
+        let speechGeneration = speechStartGeneration
         readerPosition = nextPosition
-        readerJumpPosition = nextPosition
-        speakPage(at: speechPageIndex)
+        readerJumpPosition = nil
+        DispatchQueue.main.async {
+            guard chapterGeneration == model.chapterLoadGeneration, speechGeneration == speechStartGeneration,
+                  readAloudByPage, speech.hasActivePlayback, speechPageIndex == nextPage else { return }
+            readerJumpPosition = nextPosition
+        }
+        speakPage(at: nextPage)
     }
 
     private func prefetchNextChapterSpeech(engine: HttpTTS) {
@@ -2594,37 +3505,45 @@ struct ReaderView: View {
         let chapterIndex = model.currentIndex
         Task {
             guard let content = await model.nextSpeechContent(
-                rules: activeRules
+                rules: model.usesReplaceRules ? replaceRules.rules : []
             ), selectedHTTPEngine?.id == engine.id,
                generation == model.chapterLoadGeneration,
                speechGeneration == speechStartGeneration,
                bookURL == model.book.bookUrl, chapterIndex == model.currentIndex else { return }
-            speech.prefetchHTTP(engine: engine, text: content, limit: 10)
+            let body = content as NSString
+            let prose = ChapterInlineMedia(content).textForReading(body, range: NSRange(location: 0, length: body.length))
+            speech.prefetchHTTP(engine: engine, text: prose, limit: 10)
         }
     }
 
     private func continueSpeechToNextChapter() {
+        if speechChaptersRemaining > 0 {
+            speechChaptersRemaining -= 1
+            if speechChaptersRemaining == 0 {
+                stopSpeechIfNeeded()
+                return
+            }
+        }
         guard model.canGoNext else {
-            speechTimerTask?.cancel()
-            speechTimerRemaining = 0
+            stopSpeechIfNeeded()
             return
         }
-        saveProgress(immediate: true)
-        resumesSpeechAfterChapterLoad = true
-        readerJumpPosition = nil
-        model.goNext()
-        readerPosition = model.requestedPosition
+        moveSpeechToChapter(direction: 1)
     }
 
     private func moveSpeechToChapter(direction: Int) {
-        let canMove = direction < 0 ? model.canGoPrevious : model.canGoNext
-        guard canMove else { return }
-        speech.stop()
+        guard let next = model.navigationIndex(direction: direction) else { return }
+        speech.beginContinuation()
+        speechChapterLoad?.task.cancel()
+        pendingPageSpeechPosition = nil
         saveProgress(immediate: true)
-        resumesSpeechAfterChapterLoad = true
         readerJumpPosition = nil
-        if direction < 0 { model.goPrevious() } else { model.goNext() }
+        model.select(index: next)
         readerPosition = model.requestedPosition
+        let generation = model.chapterLoadGeneration
+        speechChapterLoad = (generation, Task { @MainActor in
+            await loadReaderChapter(generation: generation, continuingSpeech: true)
+        })
     }
 
     private func scheduleSpeechTimer() {
@@ -2635,14 +3554,13 @@ struct ReaderView: View {
             do {
                 while speechTimerRemaining > 0 {
                     try await Task.sleep(nanoseconds: 60 * 1_000_000_000)
-                    if !speech.isSpeaking && !speech.isPaused && !resumesSpeechAfterChapterLoad {
+                    if !speech.isSpeaking && !speech.isPaused && pendingPageSpeechPosition == nil {
                         speechTimerRemaining = 0
                         break
                     }
                     if !speech.isPaused { speechTimerRemaining -= 1 }
                     if speechTimerRemaining == 0 {
-                        speech.stop()
-                        resumesSpeechAfterChapterLoad = false
+                        stopSpeechIfNeeded()
                     }
                 }
             } catch { }
@@ -2658,6 +3576,7 @@ struct ReaderView: View {
             voiceIdentifier: systemTTSVoice,
             ignoresAudioFocus: ignoreAudioFocus,
             pausesForPhoneCalls: pauseReadAloudWhilePhoneCalls,
+            resumeTransientInterruptions: ttsResumeAfterInterruption,
             mediaButtonPerNext: mediaButtonPerNext,
             bookName: model.book.name,
             chapterTitle: model.title,
@@ -2674,9 +3593,41 @@ struct ReaderView: View {
         return defaults.integer(forKey: "pageAnim")
     }
 
+    private var activeTTSEngineTag: String {
+        bookTTSEngineTag ?? globalTTSEngineTag
+    }
+
+    private var globalTTSEngineTag: String {
+        supportsTTSEngine(appTTSEngine) ? appTTSEngine : ""
+    }
+
+    private var globalTTSEngineBinding: Binding<String> {
+        Binding(get: { globalTTSEngineTag }, set: { value in
+            if supportsTTSEngine(value) { appTTSEngine = value }
+        })
+    }
+
+    private var selectedSynthesisEngine: ReaderSpeechController.SynthesisEngine? {
+        switch activeTTSEngineTag {
+        case EdgeSpeechSynthesizer.engineTag: .edge(edgeSpeechVoice)
+        case OfflineSpeechSynthesizer.engineTag: .offline
+        default: nil
+        }
+    }
+
+    private var bookTTSEngineTag: String? {
+        guard let tag = model.book.readConfig?.ttsEngine, supportsTTSEngine(tag) else { return nil }
+        return tag
+    }
+
+    private func supportsTTSEngine(_ tag: String) -> Bool {
+        if tag == OfflineSpeechSynthesizer.engineTag { return offlineInstallation.isInstalled }
+        return tag.isEmpty || tag == EdgeSpeechSynthesizer.engineTag
+            || httpTTSEngines.contains { String($0.id) == tag }
+    }
+
     private var selectedHTTPEngine: HttpTTS? {
-        let value = model.book.readConfig?.ttsEngine ?? appTTSEngine
-        guard let id = Int64(value) else { return nil }
+        guard let id = Int64(activeTTSEngineTag) else { return nil }
         return httpTTSEngines.first { $0.id == id }
     }
 
@@ -2688,8 +3639,9 @@ struct ReaderView: View {
 
     private var bookTTSEngineBinding: Binding<String> {
         Binding(
-            get: { model.book.readConfig?.ttsEngine ?? "__global__" },
+            get: { bookTTSEngineTag ?? "__global__" },
             set: { value in
+                guard value == "__global__" || supportsTTSEngine(value) else { return }
                 let updated = model.setTTSEngine(value == "__global__" ? nil : value)
                 saveReaderSetting(updated) { $0.ttsEngine = updated.readConfig?.ttsEngine }
             }
@@ -2697,7 +3649,7 @@ struct ReaderView: View {
     }
 
     private func readerSettingErrorPresented(inSettings: Bool) -> Binding<Bool> {
-        Binding(get: { readerSettingSaveError != nil && showsReaderSettings == inSettings },
+        Binding(get: { readerSettingSaveError != nil && (activeSheet == .settings) == inSettings },
                 set: { if !$0 { readerSettingSaveError = nil } })
     }
 
@@ -2711,37 +3663,21 @@ struct ReaderView: View {
     }
 
     private func loadHTTPEngines() async {
-        guard let database = try? LegadoDatabase(url: LegadoDatabase.defaultURL()) else { return }
-        let repository = SQLiteConfigurationRepository(database: database)
-        var values = (try? await repository.loadHttpTTS()) ?? []
-        if values.isEmpty,
-           let url = Bundle.main.url(forResource: "httpTTS", withExtension: "json"),
-           let data = try? Data(contentsOf: url),
-           let defaults = try? JSONDecoder().decode([HttpTTS].self, from: data) {
-            values = defaults
-            try? await repository.saveHttpTTS(values)
+        if offlineInstallation == .checking {
+            let snapshot = await OfflineSpeechSynthesizer.shared.currentInstallationState()
+            if !Task.isCancelled, offlineInstallation == .checking { offlineInstallation = snapshot }
         }
-        httpTTSEngines = values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        if !appTTSEngine.isEmpty, selectedHTTPEngine == nil { appTTSEngine = "" }
+        let values = try? await HttpTTSLibraryModel.loadStoredEngines()
+        guard !Task.isCancelled, let values else { return }
+        httpTTSEngines = values
+        hasLoadedSpeechEngines = true
+        if appTTSEngine != OfflineSpeechSynthesizer.engineTag, !supportsTTSEngine(appTTSEngine) {
+            appTTSEngine = ""
+        }
     }
 }
 
 #if DEBUG
-private actor ReaderPagedBoundaryTestLoader: ChapterContentLoading {
-    private var failFirst: Bool
-    init(failFirst: Bool) { self.failFirst = failFirst }
-    func loadContent(book: Book, chapter: BookChapter, source: BookSource, nextChapterURL: String?, maxPages: Int) async -> ChapterContentReport {
-        if chapter.index != 20 {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if failFirst {
-                failFirst = false
-                return .init(diagnostics: [.init(severity: .error, code: "content.request", message: "模拟章节加载失败", rule: chapter.url)])
-            }
-        }
-        return .init(title: chapter.title, content: "第\(chapter.index + 1)章的合成测试正文。")
-    }
-}
-
 private struct ReaderFailureTestLoader: ChapterContentLoading {
     func loadContent(book: Book, chapter: BookChapter, source: BookSource, nextChapterURL: String?, maxPages: Int) async -> ChapterContentReport {
         .init(content: ProcessInfo.processInfo.arguments.contains("-uiReaderPartialFailure") ? "本章只加载了第一页正文。" : "",
@@ -2749,44 +3685,3 @@ private struct ReaderFailureTestLoader: ChapterContentLoading {
     }
 }
 #endif
-
-private struct ReaderTOCEntry: Identifiable {
-    let chapter: BookChapter
-    let index: Int
-    let number: Int
-    var id: String { chapter.id }
-}
-
-private struct ReaderTOCChapterLabel: View, Equatable {
-    let title: String
-    let number: Int
-    let isCurrent: Bool
-    let isCached: Bool
-    let progress: Double
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text("\(number)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(isCurrent ? ReadingTheme.accent : (isCached ? Color.primary : Color.secondary))
-                .frame(width: 30, alignment: .trailing)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).foregroundStyle(isCurrent || isCached ? Color.primary : Color.secondary).lineLimit(2)
-                if isCurrent {
-                    HStack(spacing: 6) {
-                        Text("正在阅读")
-                        ProgressView(value: progress).tint(ReadingTheme.accent)
-                    }
-                    .font(.caption2).foregroundStyle(ReadingTheme.accent)
-                }
-            }
-            Spacer(minLength: 8)
-            Image(systemName: isCurrent ? "checkmark.circle.fill" : "arrow.down.circle.fill")
-                .foregroundStyle(ReadingTheme.accent)
-                .opacity(isCurrent || isCached ? 1 : 0)
-                .frame(width: 18)
-                .accessibilityHidden(true)
-        }
-        .padding(.vertical, 4)
-    }
-}

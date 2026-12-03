@@ -133,18 +133,6 @@ enum DemoContent {
         return BookSourceSwitchService(detailLoader: loader, chapterLoader: loader, contentLoader: loader)
     }
 
-    static var sourceSwitchReferenceService: any SourceChapterReferencing {
-        DemoSourceReference(value: ProcessInfo.processInfo.arguments.contains("-uiDemoSourceReference")
-            ? SourceChapterReference(provider: "QQ 阅读（演示）", chapterTitle: readerChapters[1].title,
-                                     url: "https://book.qq.com/book-read/1/2", content: String(readerText.prefix(240)))
-            : nil)
-    }
-
-    private struct DemoSourceReference: SourceChapterReferencing {
-        let value: SourceChapterReference?
-        func reference(for book: Book) async -> SourceChapterReference? { value }
-    }
-
     private struct DemoSourceSwitchLoader: BookDetailLoading, ChapterListLoading, ChapterContentLoading {
         let body: String
         var sameText = false

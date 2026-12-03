@@ -24,6 +24,27 @@
 | `App/Resources/` | 默认 TXT 目录规则、HTTP TTS 配置和第三方许可证 |
 | `scripts/` | 自检与源码导出 |
 
+## 本章评论
+
+在书源编辑器的「评论」里填写当前章的评论地址和解析规则。下例适用于评论接口返回 `{"comments":[{"id":"c1","author":"读者","body":"留言"}],"next":"/comments?p=2"}` 的书源。
+
+```json
+{
+  "ruleReview": {
+    "reviewUrl": "{{chapter.url}}/comments",
+    "reviewList": "$.comments",
+    "idRule": "$.id",
+    "authorRule": "$.author",
+    "contentRule": "$.body",
+    "nextReviewUrl": "$.next"
+  }
+}
+```
+
+`reviewList` 在整个响应上执行，`contentRule`、`idRule`、`authorRule`、`avatarRule` 和 `postTimeRule` 在每一条评论内执行。接口返回空数组时，阅读器显示「本章暂无评论」。末页可省略 `next` 或返回 `null`。只有用户点「加载更多」时才请求下一页，翻页链接须与评论接口同源。
+
+地址模板可使用 `{{chapter.url}}` 和书源已保存的书籍、章节变量。识别到起点或番茄的官方章节链接时，可用 `{{reviewChapterId}}` 取得原始字符串章号。起点章节路径含书号，番茄可从官方书籍详情地址取得书号，均可用 `{{reviewBookId}}` 引用。单独提供 `reviewUrl` 时，阅读器可在应用内打开普通 HTTP(S) 评论网页，网页可使用浏览器自身的登录会话。
+
 ## 验证命令
 
 ```sh
@@ -43,20 +64,21 @@ sh scripts/self-check.sh
 
 阅读器测试在 Xcode 选择 `LegadoReaderTests` / `LegadoReaderUITests` Scheme 和具体模拟器运行。联网书源测试需要显式配置对应环境变量，默认核心回归主要采用自造响应，不能将其通过解读为所有线上书源均可用。
 
-书源和本地 TXT / EPUB 文件选择回归需要先在已启动的测试模拟器中准备文件共享应用（将下方 UUID 换成实际值）：
+书源、本地 TXT / EPUB 和阅读字体的文件选择回归需要先在已启动的测试模拟器中准备文件共享应用（将下方 UUID 换成实际值）：
 
 ```sh
 LEGADO_TEST_DEVICE="模拟器 UUID"
 sh scripts/prepare-source-import-fixture.sh "$LEGADO_TEST_DEVICE"
 xcodebuild -project Legado.xcodeproj -scheme LegadoReaderUITests \
   -destination "platform=iOS Simulator,id=$LEGADO_TEST_DEVICE" \
+  -only-testing:LegadoReaderUITests/ReaderScrollGestureTests/testFontPickerInstallsSelectedTrueTypeFile \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testJSONFilePickerOffersOpenAndImportsSelectedFiles \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testBookshelfFilePickerImportsTXTAndEPUBAndDisablesJSON \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testFileManagementFilePickerImportsTXTAndEPUBAndDisablesJSON \
   -collect-test-diagnostics never CODE_SIGNING_ALLOWED=NO test
 ```
 
-独立测试应用提供 JSON 书源和 `.txt`、`.TXT`、`.epub` 小说样本，不会被打包进正式 App。此回归检查取消后重新打开、书源 JSON 多选、本地 TXT / EPUB 可选且 JSON 不可选、导入确认、最终保存、EPUB 正文、插图与目录跳转。
+独立测试应用提供 JSON 书源、TXT / EPUB 小说样本，以及从本机 macOS 复制的测试用 TTF 字体。此回归检查取消后重新打开、书源 JSON 多选、本地 TXT / EPUB 可选且 JSON 不可选、导入确认、最终保存、EPUB 正文、插图与目录跳转。
 
 测试夹具仅在内容变化时原位写入文件，保持文件标识稳定。iOS 26 模拟器的 Files 提供器可能在样本被原子替换后返回「文件不存在」，导致已勾选文件未回传；遇到旧夹具残留时，卸载模拟器中的「书源导入测试」后重新运行准备脚本。
 
@@ -88,17 +110,13 @@ python3 scripts/export-open-source.py /tmp/legado-ios-open-source
 
 ## 维护应用源
 
-`docs/altstore.json` 是 AltStore Classic、SideStore 和 LiveContainer 共用的应用源，固定地址为：
+`docs/altstore.json` 和正式版 Release 附件 `source.json` 使用同一份内容。客户端可订阅[仓库应用源](https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json)或[最新 Release 应用源](https://github.com/Aminark/legado-ios/releases/latest/download/source.json)。
 
-```text
-https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json
-```
-
-源仅列出最新正式版，同时提供 `versions` 和旧客户端使用的顶层版本字段。版本号、构建号、最低 iOS 版本和隐私权限从实际 IPA 的 `Info.plist` 读取，下载地址、发布日期和更新说明来自 GitHub Release。目前由维护者在发布正式版后手动运行生成脚本并提交源文件。
+源仅列出最新正式版，同时提供 `versions` 和旧客户端使用的顶层版本字段。版本号、构建号、最低 iOS 版本和隐私权限从实际 IPA 的 `Info.plist` 读取，下载地址、发布日期和更新说明来自 GitHub Release。
 
 1. 新版发布时，先在 Release 草稿中上传唯一的未签名 `.ipa`，再发布正式版。
-2. 下载 GitHub 标记的 latest 正式版元数据及 IPA，运行下方生成与测试命令，检查 `docs/altstore.json` 差异后提交到 `main`。
-3. 源文件发布后，客户端刷新源即可获取该版本的下载与更新入口。只提交源码或上传未发布的草稿不会更新应用源。
+2. 发布后，GitHub Actions 的 `Update AltStore Source` 工作流读取 latest 正式版及其 IPA，校验后上传 `source.json`，并将相同内容同步到默认分支的 `docs/altstore.json`。
+3. 检查工作流结果并刷新客户端应用源。如果需要补发，可在工作流页面选择默认分支并点击 `Run workflow`。也可以按下方命令手动生成与上传。
 
 本地生成（需要 Python 3.9+；获取 Release 元数据时使用已登录的 GitHub CLI）：
 
@@ -109,12 +127,21 @@ source_release_tag=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[
 gh release download "$source_release_tag" --repo Aminark/legado-ios \
   --pattern '*.ipa' --dir "$source_update_dir"
 python3 scripts/update-altstore-source.py \
-  --ipa "$source_update_dir/legado-ios-v0.1.15-build21-unsigned.ipa" \
-  --release "$source_update_dir/release.json"
+  --ipa "$source_update_dir/"*.ipa \
+  --release "$source_update_dir/release.json" \
+  --output "$source_update_dir/source.json"
 python3 -m unittest discover -s scripts/tests -v
+cp "$source_update_dir/source.json" docs/altstore.json
+git diff -- docs/altstore.json
 ```
 
-请将示例 IPA 文件名换成实际下载的附件名。脚本会核对包标识、Release 标签与 IPA 版本、文件大小，以及 Release 提供的 SHA-256（如有），避免源指向与本地检查不一致的包。当前生成器针对本项目无扩展、无额外 entitlement 的未签名 IPA；改用签名包、增加扩展或 entitlement 时，需要同步完善权限提取，生成器会拒绝带签名资源、描述文件或扩展的 IPA。
+确认版本及差异后，将源添加到该版本的 Release 附件：
+
+```sh
+gh release upload "$source_release_tag" "$source_update_dir/source.json" --repo Aminark/legado-ios
+```
+
+脚本会核对包标识、Release 标签与 IPA 版本、文件大小，以及 Release 提供的 SHA-256（如有），避免源指向与本地检查不一致的包。当前生成器针对本项目无扩展、无额外 entitlement 的未签名 IPA；改用签名包、增加扩展或 entitlement 时，需要同步完善权限提取，生成器会拒绝带签名资源、描述文件或扩展的 IPA。
 
 发布后检查固定地址可匿名访问、图标和截图能正常加载，并下载源中 IPA 再核对大小、摘要和版本。客户端的添加源、安装、更新与签名流程需分别实测；源文件校验通过不代表已完成真机安装验证。
 

@@ -37,7 +37,7 @@ struct ReadingHistoryView: View {
                                 destination(for: record)
                             } label: {
                                 HStack(spacing: 13) {
-                                    Image(systemName: "book.pages.fill")
+                                    Image(systemName: "book.closed.fill")
                                         .foregroundStyle(ReadingTheme.accent)
                                         .frame(width: 38, height: 38)
                                         .background(ReadingTheme.accentSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 11))
@@ -104,7 +104,8 @@ struct ReadingHistoryView: View {
         if let book = books.books.first(where: { $0.name == record.bookName }) {
             BookshelfReadView(
                 book: book,
-                source: sources.sources.first(where: { $0.bookSourceUrl == book.origin })
+                source: sources.sources.first(where: { $0.bookSourceUrl == book.origin }),
+                coordinator: books.updateCoordinator
             )
         } else {
             SearchView(initialKeyword: record.bookName)

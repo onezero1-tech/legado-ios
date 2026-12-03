@@ -8,27 +8,207 @@ struct ReaderParagraph: Identifiable, Equatable {
     let text: String
 }
 
+/// Row IDs are offsets in the current source's chapter array. Volume headings
+/// have rows, but do not occupy a stop on the chapter slider.
+struct ReaderChapterDirectory: Sendable {
+    struct Row: Identifiable, Sendable {
+        let id: Int
+        let title: String
+        let number: Int?
+        let chapterURL: String
+    }
+
+    let rows: [Row]
+    let readableIndices: [Int]
+
+    init(_ chapters: [BookChapter]) {
+        var indices: [Int] = []
+        rows = chapters.enumerated().map { index, chapter in
+            if !chapter.isVolume { indices.append(index) }
+            return Row(id: index, title: chapter.title, number: chapter.isVolume ? nil : indices.count, chapterURL: chapter.url)
+        }
+        readableIndices = indices
+    }
+
+    func rows(matching search: String, descending: Bool) -> [Row] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let number = Int(query)
+        let matches = query.isEmpty ? rows : rows.filter {
+            $0.title.localizedCaseInsensitiveContains(query) || (number != nil && $0.number == number)
+        }
+        return descending ? Array(matches.reversed()) : matches
+    }
+}
+
+extension ReaderChapterDirectory {
+    struct Hierarchy: Sendable {
+        struct Row: Identifiable, Sendable {
+            let id: Int
+            let title: String
+            let chapter: ReaderChapterDirectory.Row?
+            let depth: Int
+            var hasChildren: Bool { !children.isEmpty }
+            fileprivate let parent: Int?
+            fileprivate var children: [Int] = []
+        }
+
+        private var nodes: [Row] = []
+        private var roots: [Int] = []
+        private var firstNodeForChapter: [Int: Int] = [:]
+        private var expandedRows: [Row] = []
+
+        init?(directory: ReaderChapterDirectory, navigation: [EPUBNavigationEntry]) {
+            guard navigation.contains(where: { !$0.children.isEmpty }) else { return nil }
+            let chapters = Dictionary(directory.rows.map { ($0.chapterURL, $0) }, uniquingKeysWith: { first, _ in first })
+            func append(_ entry: EPUBNavigationEntry, parent: Int?) -> Int? {
+                let chapter = entry.chapterURL.flatMap { chapters[$0] }
+                let id = nodes.count
+                nodes.append(Row(id: id, title: entry.title.isEmpty ? chapter?.title ?? "未命名章节" : entry.title,
+                                 chapter: chapter, depth: parent.map { nodes[$0].depth + 1 } ?? 0, parent: parent))
+                if let chapter, firstNodeForChapter[chapter.id] == nil { firstNodeForChapter[chapter.id] = id }
+                let children = entry.children.compactMap { append($0, parent: id) }
+                if chapter == nil && children.isEmpty {
+                    nodes.removeLast()
+                    return nil
+                }
+                nodes[id].children = children
+                return id
+            }
+            roots = navigation.compactMap { append($0, parent: nil) }
+            guard nodes.contains(where: \.hasChildren) else { return nil }
+
+            // The spine can contain an introduction, an unlisted document, or text
+            // before the first navigation anchor. Insert each run between its spine
+            // neighbors, inside their shared group when both belong to one.
+            var missing: [ReaderChapterDirectory.Row] = []
+            var previous: Int?
+            var insertBefore: [Int: [Int]] = [:]
+            for row in directory.rows {
+                guard let next = firstNodeForChapter[row.id] else { missing.append(row); continue }
+                if !missing.isEmpty {
+                    var anchor = next
+                    let preceding = previous.map { ancestorIDs(of: $0).union([$0]) } ?? []
+                    while let parent = nodes[anchor].parent, !preceding.contains(parent) { anchor = parent }
+                    insertBefore[anchor, default: []] += appendMissing(missing, parent: nodes[anchor].parent)
+                    missing.removeAll(keepingCapacity: true)
+                }
+                previous = next
+            }
+            if !insertBefore.isEmpty {
+                func insertingMissing(in siblings: [Int]) -> [Int] {
+                    siblings.flatMap { (insertBefore[$0] ?? []) + [$0] }
+                }
+                roots = insertingMissing(in: roots)
+                for id in nodes.indices where !nodes[id].children.isEmpty {
+                    nodes[id].children = insertingMissing(in: nodes[id].children)
+                }
+            }
+            let trailing = appendMissing(missing, parent: nil)
+            roots.append(contentsOf: trailing)
+            expandedRows = insertBefore.isEmpty ? nodes : orderedRows(descending: false, collapsed: [], matches: nil)
+        }
+
+        private mutating func appendMissing(_ chapters: [ReaderChapterDirectory.Row], parent: Int?) -> [Int] {
+            chapters.map { chapter in
+                let id = nodes.count
+                nodes.append(Row(id: id, title: chapter.title, chapter: chapter,
+                                 depth: parent.map { nodes[$0].depth + 1 } ?? 0, parent: parent))
+                firstNodeForChapter[chapter.id] = id
+                return id
+            }
+        }
+
+        func rows(matching search: String, descending: Bool, collapsed: Set<Int>) -> [Row] {
+            let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            if query.isEmpty {
+                if !descending, collapsed.isEmpty { return expandedRows }
+                return orderedRows(descending: descending, collapsed: collapsed, matches: nil)
+            }
+            var matches: Set<Int> = []
+            let number = Int(query)
+            for node in nodes where node.title.localizedCaseInsensitiveContains(query)
+                || (number != nil && node.chapter?.number == number) {
+                var current: Int? = node.id
+                while let id = current, matches.insert(id).inserted { current = nodes[id].parent }
+            }
+            return orderedRows(descending: descending, collapsed: [], matches: matches)
+        }
+
+        private func orderedRows(descending: Bool, collapsed: Set<Int>, matches: Set<Int>?) -> [Row] {
+            var result: [Row] = []
+            func visit(_ siblings: [Int]) {
+                for offset in siblings.indices {
+                    let id = siblings[descending ? siblings.count - 1 - offset : offset]
+                    if let matches, !matches.contains(id) { continue }
+                    let node = nodes[id]
+                    result.append(node)
+                    if !collapsed.contains(id) { visit(node.children) }
+                }
+            }
+            visit(roots)
+            return result
+        }
+
+        func visibleID(for chapterIndex: Int, collapsed: Set<Int>) -> Int? {
+            guard var visible = firstNodeForChapter[chapterIndex] else { return nil }
+            var parent = nodes[visible].parent
+            while let id = parent {
+                if collapsed.contains(id) { visible = id }
+                parent = nodes[id].parent
+            }
+            return visible
+        }
+
+        func ancestors(for chapterIndex: Int) -> Set<Int> {
+            firstNodeForChapter[chapterIndex].map(ancestorIDs(of:)) ?? []
+        }
+
+        private func ancestorIDs(of node: Int) -> Set<Int> {
+            var result: Set<Int> = []
+            var parent = nodes[node].parent
+            while let id = parent { result.insert(id); parent = nodes[id].parent }
+            return result
+        }
+    }
+}
+
 struct ReaderScrollChapter: Identifiable, Equatable {
     let id: Int
     let title: String
     let content: String
     var error: String? = nil
+    var hasComments = false
+    var changes: [RuleChangePreview] = []
 }
 
-struct ReaderChapterTransition: Equatable {
-    let id: Int
-    let direction: Int
+struct ReaderChapterCommentsTarget: Identifiable {
+    let book: Book
+    let chapter: BookChapter
+    let source: BookSource
+    let official: OfficialCommentChapter?
+
+    var id: String { "\(source.id)\u{0}\(chapter.id)\u{0}\(chapter.index)" }
 }
 
-struct ReaderPreparedChapter {
-    let request: Int
-    let generation: Int
-    let fromIndex: Int
-    let targetIndex: Int
-    let direction: Int
-    let title: String
-    let content: String
-    let fromCache: Bool
+struct ReaderChapterCommentPages {
+    private(set) var comments: [ChapterComment] = []
+    private(set) var nextPageURL: URL?
+    private var receivedFirstPage = false
+    private var seenIDs: Set<String> = []
+    private var visited: Set<URL> = []
+
+    mutating func append(_ page: ChapterCommentPage, requestedURL: URL?) {
+        if let requestedURL {
+            guard receivedFirstPage, nextPageURL == requestedURL, visited.insert(requestedURL).inserted else { return }
+        } else {
+            guard !receivedFirstPage else { return }
+            receivedFirstPage = true
+        }
+        for comment in page.comments where seenIDs.insert(comment.id).inserted {
+            comments.append(comment)
+        }
+        nextPageURL = page.nextPageURL.flatMap { visited.contains($0) ? nil : $0 }
+    }
 }
 
 enum ReaderPositionResolver {
@@ -39,18 +219,44 @@ enum ReaderPositionResolver {
     }
 }
 
+struct ReaderProgressSyncLifecycle {
+    private var wasBackgrounded = false
+
+    mutating func shouldCheck(on phase: ScenePhase, hasConflict: Bool, isBusy: Bool) -> Bool {
+        switch phase {
+        case .background:
+            guard !wasBackgrounded else { return false }
+            wasBackgrounded = true
+            return !hasConflict
+        case .active:
+            defer { wasBackgrounded = false }
+            return wasBackgrounded && !hasConflict && !isBusy
+        default:
+            return false
+        }
+    }
+}
+
 @MainActor
 final class ReaderViewModel: ObservableObject {
     @Published private(set) var isLoading = false
+    @Published private(set) var isWaitingForSource = false
     @Published private(set) var title: String
     @Published private(set) var content = "" {
-        didSet { updateImageBlocks() }
+        didSet {
+            cachedParagraphs = nil
+            updateImageBlocks()
+        }
     }
     @Published private(set) var imageBlocks: [ChapterContentBlock] = []
-    var hasImageContent: Bool { imageBlocks.contains { if case .image = $0.content { return true }; return false } }
+    @Published private(set) var changePreviews: [RuleChangePreview] = []
+    private var previousChanges: [RuleChangePreview] = []
+    private var continuationChanges: [RuleChangePreview] = []
+    private(set) var hasImageContent = false
     var imageSource: BookSource { source ?? BookSource(bookSourceUrl: book.origin, bookSourceName: book.originName) }
 
     private func updateImageBlocks() {
+        hasImageContent = false
         let allowBareURLs = source?.bookSourceType == 2 || source?.ruleContent?.imageStyle?.uppercased() == "FULL"
         guard allowBareURLs || content.range(of: "<img", options: .caseInsensitive) != nil
                 || content.range(of: "<mip-img", options: .caseInsensitive) != nil
@@ -61,18 +267,28 @@ final class ReaderViewModel: ObservableObject {
         imageBlocks = ChapterImageParser().blocks(in: content,
             baseURL: currentChapter.flatMap { URL(string: $0.baseUrl.isEmpty ? $0.url : $0.baseUrl) },
             allowBareURLs: allowBareURLs)
+        let hasPictures = imageBlocks.contains { if case .image = $0.content { return true }; return false }
+        let hasProse = imageBlocks.contains { if case .text = $0.content { return true }; return false }
+        let mixedText = source?.bookSourceType != 2 && hasProse && hasPictures &&
+            (source?.ruleContent?.imageStyle?.uppercased() == "TEXT" || ChapterInlineMedia(content).items.contains(where: \.isCard))
+        hasImageContent = hasPictures && !mixedText
     }
     @Published private(set) var diagnostics: [RuleDiagnostic] = []
     @Published private(set) var currentIndex: Int
     @Published private(set) var chapterLoadGeneration = 0
-    @Published private(set) var paragraphs: [ReaderParagraph] = []
+    private(set) var displayedChapterGeneration = 0
+    private var cachedParagraphs: [ReaderParagraph]?
+    var paragraphs: [ReaderParagraph] {
+        if let cachedParagraphs { return cachedParagraphs }
+        let result = Self.makeParagraphs(content)
+        cachedParagraphs = result
+        return result
+    }
     @Published private(set) var requestedPosition: Int
     @Published private(set) var loadedFromCache = false
-    @Published private(set) var hasLoadedCurrentChapter = false
-    @Published private(set) var pagedChapterDirection: Int?
-    @Published private(set) var showsPagedChapterLoading = false
-    @Published private(set) var pagedChapterError: String?
-    @Published private(set) var chapterTransition: ReaderChapterTransition?
+    @Published private(set) var hasLoadedCurrentChapter = false {
+        didSet { if !hasLoadedCurrentChapter, !changePreviews.isEmpty { changePreviews = [] } }
+    }
     @Published private(set) var previousTitle = ""
     @Published private(set) var previousContent = ""
     @Published private(set) var continuationTitle = ""
@@ -83,38 +299,69 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var scrollRevision = 0
     @Published private(set) var isLoadingScrollAhead = false
     @Published private(set) var isLoadingScrollBehind = false
-    @Published private(set) var isCaching = false
-    @Published private(set) var cacheCompleted = 0
-    @Published private(set) var cacheTotal = 0
-    @Published private(set) var cacheFailed = 0
-    @Published private(set) var cacheError: String?
-    @Published private(set) var cachedChapterURLs: Set<String> = []
 
     @Published private(set) var book: Book
-    private(set) var chapters: [BookChapter]
+    private(set) var chapters: [BookChapter] {
+        didSet {
+            directory = ReaderChapterDirectory(chapters)
+            hierarchyTask?.cancel()
+            hierarchyTask = nil
+            if epubHierarchy != nil { epubHierarchy = nil }
+        }
+    }
+    private(set) lazy var directory = ReaderChapterDirectory(chapters)
+    @Published private(set) var epubHierarchy: ReaderChapterDirectory.Hierarchy?
+    private var hierarchyTask: Task<ReaderChapterDirectory.Hierarchy?, Error>?
+
+    func prepareEPUBHierarchy() async {
+        guard book.origin == "local", URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub",
+              epubHierarchy == nil, !Task.isCancelled else { return }
+        if hierarchyTask == nil {
+            hierarchyTask = Task.detached(priority: .utility) { [book, localService, directory] in
+                try Task.checkCancellation()
+                let entries = try localService.epubNavigation(book: book)
+                try Task.checkCancellation()
+                return ReaderChapterDirectory.Hierarchy(directory: directory, navigation: entries)
+            }
+        }
+        guard let task = hierarchyTask else { return }
+        do {
+            guard let hierarchy = try await task.value, hierarchyTask == task, epubHierarchy == nil else { return }
+            epubHierarchy = hierarchy
+        } catch {
+            if hierarchyTask == task { hierarchyTask = nil }
+        }
+    }
+
+    var currentChapterNumber: Int {
+        directory.rows.indices.contains(currentIndex) ? directory.rows[currentIndex].number ?? 0 : 0
+    }
+    var onlineSourceID: String? { source?.id }
+    var chapterConfiguration: String? { source?.chapterConfiguration }
+    let chapterCache: ChapterContentCache
     private var source: BookSource?
     private let localService: LocalBookService
-    private let sanitizer = ContentSanitizer()
+    private var preloadTask: Task<Void, Never>?
+    private var previousPreparation: Task<Void, Never>?
+    private var upcomingRequests: [String: Task<CoordinatedChapterContent, Never>] = [:]
+    private let settingsStore: ApplicationSettingsStore
+    private var preloadCount = 0
+    private var readingRules: [ReplaceRule] = []
+    private var initialContentStamp: ChapterContentStamp?
+    private var preparedChapters: [BookChapter: (body: ContentProcessingReport, stamp: ChapterContentStamp)] = [:]
+    private var directoryUpdateTask: Task<Void, Never>?
+    private var lastDirectoryCheck: Int64 = 0
     private let contentCoordinator: ChapterContentCoordinator
     private var demoChapterContent: String?
     private var previousLoadedIndex: Int?
     private var continuationLoadedIndex: Int?
     @Published private(set) var scrollRetries: Set<Int> = []
     private var sourceCacheNeedsInvalidation = false
-    private var refreshAfterRuleChange = false
     private var pendingSourceContent: ChapterContentReport?
-    private var cacheTask: Task<Void, Never>?
-    private var cacheGeneration = 0
-    private var cacheRefreshGeneration = 0
-    private var pagedRequestGeneration = 0
-    private var preloadTask: Task<Void, Never>?
-    private var prefetchLimit: Int?
-
-    var cacheSucceeded: Int { cacheCompleted - cacheFailed }
 
     func bookmarks(at position: Int, in bookmarks: [Bookmark], pageRange: NSRange? = nil) -> [Bookmark] {
         bookmarks.filter { bookmark in
-            guard bookmark.bookName == book.name, bookmark.bookAuthor == book.author,
+            guard bookmark.epubLocation == nil, bookmark.bookName == book.name, bookmark.bookAuthor == book.author,
                   bookmark.resolvedChapterIndex(in: chapters) == currentIndex else { return false }
             if bookmark.chapterPosition == max(position, 0) { return true }
             if let pageRange, pageRange.length > 0 {
@@ -124,13 +371,21 @@ final class ReaderViewModel: ObservableObject {
         }
     }
 
+    var visibleScrollChapters: [ReaderScrollChapter] {
+        if scrollChapters.isEmpty, hasLoadedCurrentChapter { return [scrollChapterForCurrentContent()] }
+        return scrollChapters
+    }
+
     func prepareContinuousReading(rules: [ReplaceRule]) async {
         guard hasLoadedCurrentChapter, !hasImageContent else { return }
         if scrollChapters.isEmpty {
             scrollChapters = [scrollChapterForCurrentContent()]
         }
-        async let ahead: Void = extendContinuousReading(direction: 1, rules: rules)
-        async let behind: Void = extendContinuousReading(direction: -1, rules: rules)
+        guard let active = scrollChapters.firstIndex(where: { $0.id == currentIndex }) else { return }
+        let needsAhead = scrollChapters.count - active <= 2
+        let needsBehind = active < 2
+        async let ahead: Void = needsAhead ? extendContinuousReading(direction: 1, rules: rules) : ()
+        async let behind: Void = needsBehind ? extendContinuousReading(direction: -1, rules: rules) : ()
         _ = await (ahead, behind)
     }
 
@@ -160,7 +415,8 @@ final class ReaderViewModel: ObservableObject {
             // in flight. Installing its result now would create a chapter gap.
             guard scrollChapters.contains(where: { $0.id == edge }) else { return }
             let chapter = ReaderScrollChapter(
-                id: index, title: value.title, content: value.content, error: value.error
+                id: index, title: value.title, content: value.content, error: value.error,
+                hasComments: commentsTarget(at: index) != nil, changes: value.changes
             )
             if !scrollChapters.contains(where: { $0.id == index }) {
                 scrollChapters.append(chapter)
@@ -177,7 +433,8 @@ final class ReaderViewModel: ObservableObject {
         let value = await loadAdjacentChapter(chapters[index], rules: rules, forceRefresh: true)
         guard revision == scrollRevision, !Task.isCancelled,
               let slot = scrollChapters.firstIndex(where: { $0.id == index }) else { return }
-        scrollChapters[slot] = .init(id: index, title: value.title, content: value.content, error: value.error)
+        scrollChapters[slot] = .init(id: index, title: value.title, content: value.content, error: value.error,
+                                     hasComments: commentsTarget(at: index) != nil, changes: value.changes)
         if currentIndex == index { setContinuousChapter(scrollChapters[slot]) }
     }
 
@@ -198,19 +455,20 @@ final class ReaderViewModel: ObservableObject {
         currentIndex = chapter.id
         title = chapter.title
         content = chapter.content
-        paragraphs = Self.makeParagraphs(chapter.content)
+        changePreviews = chapter.changes
         diagnostics = []
         hasLoadedCurrentChapter = true
+        if chapter.error == nil { schedulePreload() }
     }
 
     private func scrollChapterForCurrentContent() -> ReaderScrollChapter {
         .init(id: currentIndex, title: title, content: content,
-              error: currentChapterError)
+              error: currentChapterError, hasComments: commentsTarget(at: currentIndex) != nil, changes: changePreviews)
     }
 
-    private func clearContinuousReading() {
+    private func clearContinuousReading(keepingWindow: Bool = false) {
         scrollRevision &+= 1
-        scrollChapters = []
+        if !keepingWindow { scrollChapters = [] }
         isLoadingScrollAhead = false
         isLoadingScrollBehind = false
         scrollRetries = []
@@ -223,16 +481,17 @@ final class ReaderViewModel: ObservableObject {
         source: BookSource,
         service: any ChapterContentLoading = NetworkBookService(),
         cache: ChapterContentCache = .live(),
-        prefetchLimit: Int? = nil
+        settingsStore: ApplicationSettingsStore = .shared
     ) {
         let resolvedIndex = Self.validIndex(initialIndex, chapters: chapters)
         self.book = book
         self.chapters = chapters
         currentIndex = resolvedIndex
         self.source = source
+        self.settingsStore = settingsStore
         localService = .init()
+        chapterCache = cache
         contentCoordinator = .init(loader: service, cache: cache)
-        self.prefetchLimit = prefetchLimit
         requestedPosition = resolvedIndex == book.durChapterIndex ? max(book.durChapterPos, 0) : 0
         title = chapters.indices.contains(resolvedIndex) ? chapters[resolvedIndex].title : book.name
     }
@@ -241,7 +500,6 @@ final class ReaderViewModel: ObservableObject {
         self.init(book: book, chapters: chapters, initialIndex: initialIndex)
         self.content = content
         demoChapterContent = content
-        paragraphs = Self.makeParagraphs(content)
         hasLoadedCurrentChapter = true
     }
 
@@ -257,13 +515,26 @@ final class ReaderViewModel: ObservableObject {
         self.chapters = chapters
         currentIndex = resolvedIndex
         source = nil
+        settingsStore = .shared
         self.localService = localService
+        chapterCache = cache
         contentCoordinator = .init(cache: cache)
         requestedPosition = resolvedIndex == book.durChapterIndex ? max(book.durChapterPos, 0) : 0
         title = chapters.indices.contains(resolvedIndex) ? chapters[resolvedIndex].title : book.name
     }
 
     var currentChapter: BookChapter? { chapters.indices.contains(currentIndex) ? chapters[currentIndex] : nil }
+
+    func commentsTarget(at index: Int) -> ReaderChapterCommentsTarget? {
+        guard let source, source.id == book.origin, chapters.indices.contains(index) else { return nil }
+        let chapter = chapters[index]
+        guard !chapter.isVolume, chapter.bookUrl == book.bookUrl else { return nil }
+        let official = OfficialCommentChapter.resolve(book: book, chapter: chapter)
+        guard official != nil || source.ruleReview?.supportsChapterComments == true ||
+                source.ruleReview?.supportsChapterCommentsPage == true else { return nil }
+        return .init(book: book, chapter: chapter, source: source, official: official)
+    }
+
     var nextChapter: BookChapter? { nextReadableChapter(after: currentIndex) }
     var canGoPrevious: Bool { navigationIndex(direction: -1) != nil }
     var canGoNext: Bool { navigationIndex(direction: 1) != nil }
@@ -289,47 +560,10 @@ final class ReaderViewModel: ObservableObject {
         return current
     }
 
-    func cacheNextTen() { startCaching(limit: 10) }
-
-    func cacheRemaining() { startCaching(limit: nil) }
-
-    func cancelCaching() {
-        let wasCaching = isCaching
-        cacheGeneration &+= 1
-        cacheTask?.cancel()
-        cacheTask = nil
-        isCaching = false
-        if wasCaching { Task { [weak self] in await self?.refreshCachedChapters() } }
-    }
-
-    func refreshCachedChapters() async {
-        cacheRefreshGeneration &+= 1
-        let generation = cacheRefreshGeneration
-        let bookURL = book.bookUrl
-        let sourceID = source?.id
-        var urls: Set<String>
-        if source == nil {
-            urls = Set(chapters.map(\.url))
-        } else {
-            urls = await contentCoordinator.cachedChapterURLs(bookURL: bookURL, among: chapters)
-        }
-        guard generation == cacheRefreshGeneration, book.bookUrl == bookURL, source?.id == sourceID else { return }
-        if isCaching { urls.formUnion(cachedChapterURLs) }
-        if urls != cachedChapterURLs { cachedChapterURLs = urls }
-    }
-
-    func isChapterCached(_ chapter: BookChapter) -> Bool {
-        source == nil || cachedChapterURLs.contains(chapter.url)
-    }
-
     func applySourceSwitch(_ report: BookSourceSwitchReport, source: BookSource) {
-        cancelCaching()
-        cacheRefreshGeneration &+= 1
-        cacheCompleted = 0
-        cacheTotal = 0
-        cacheFailed = 0
-        cacheError = nil
-        cachedChapterURLs = []
+        stopBackgroundReading()
+        preparedChapters.removeAll()
+        lastDirectoryCheck = 0
         book = report.book
         chapters = report.chapters
         self.source = source
@@ -339,31 +573,112 @@ final class ReaderViewModel: ObservableObject {
         pendingSourceContent = report.verifiedContent
     }
 
-    func load(rules: [ReplaceRule], forceRefresh: Bool = false, prefetchNextChapter: Bool = true) async {
-        guard !isLoading else { return }
-        let forceRefresh = forceRefresh || refreshAfterRuleChange
-        refreshAfterRuleChange = false
-        if !content.isEmpty && !forceRefresh {
-            if prefetchNextChapter, let source { schedulePreload(after: currentIndex, source: source) }
-            return
+    static func cachedOpening(book: Book, chapters: [BookChapter], source: BookSource?, rules: [ReplaceRule],
+                              reusing prepared: ReaderViewModel? = nil, speculative: Bool = false) async -> ReaderViewModel {
+        if let source, let prepared, prepared.canResumePrepared(book: book, chapters: chapters, source: source, rules: rules) {
+            return prepared
         }
-        guard let chapter = currentChapter else { return }
+        let index = min(max(book.durChapterIndex, 0), max(chapters.count - 1, 0))
+        let reader: ReaderViewModel
+        if let source {
+            reader = ReaderViewModel(book: book, chapters: chapters, initialIndex: index, source: source)
+            await reader.prepareCachedOpening(rules: rules, speculative: speculative)
+        } else {
+            reader = ReaderViewModel(book: book, chapters: chapters, initialIndex: index)
+        }
+        // The footer needs chapter numbers on its first frame, even with the contents list closed.
+        if !Task.isCancelled, !speculative || reader.hasLoadedCurrentChapter {
+            reader.directory = await openingDirectory(chapters)
+        }
+        return reader
+    }
+
+    private nonisolated static func openingDirectory(_ chapters: [BookChapter]) async -> ReaderChapterDirectory {
+        ReaderChapterDirectory(chapters)
+    }
+
+    func canResumePrepared(book: Book, chapters: [BookChapter], source: BookSource, rules: [ReplaceRule]) -> Bool {
+        guard let stamp = initialContentStamp, chapterCache.isCurrent(stamp),
+              self.book == book, self.source == source, currentIndex == book.durChapterIndex,
+              readingRules == (usesReplaceRules ? rules : []), self.chapters == chapters else { return false }
+        return hasLoadedCurrentChapter
+    }
+
+    /// A speculative opening reads local data only. Dynamic replacements run when the user opens the book.
+    func prepareCachedOpening(rules: [ReplaceRule], speculative: Bool = false) async {
+        guard let chapter = currentChapter, let source else { return }
+        updateReadingRules(rules)
+        guard !speculative || canReuseProcessedContent else { return }
+        guard let cached = await contentCoordinator.cachedContent(book: book, chapter: chapter, source: source),
+              !Task.isCancelled else { return }
+        let rulesAtOpen = readingRules
+        let processed = await Self.process(cached.report, book: book, chapter: chapter, rules: rulesAtOpen)
+        guard !Task.isCancelled, rulesAtOpen == readingRules, let stamp = cached.stamp, chapterCache.isCurrent(stamp) else { return }
+        display(processed, diagnostics: cached.report.diagnostics, cached: true)
+        initialContentStamp = stamp
+        rememberPrepared(processed, chapter: chapter, stamp: stamp)
+    }
+
+    func replaceReadingRules(_ rules: [ReplaceRule], at position: Int) {
+        guard usesReplaceRules, readingRules != rules else { return }
+        updateReadingRules(rules)
+        invalidateProcessedContent(position: position)
+    }
+
+    private func updateReadingRules(_ rules: [ReplaceRule]) {
+        let effective = usesReplaceRules ? rules : []
+        guard effective != readingRules else { return }
+        readingRules = effective
+        preparedChapters.removeAll()
+        preloadTask?.cancel()
+    }
+
+    private func display(_ processed: ContentProcessingReport, diagnostics sourceDiagnostics: [RuleDiagnostic], cached: Bool) {
+        displayedChapterGeneration = chapterLoadGeneration
+        loadedFromCache = cached
+        changePreviews = processed.changes
+        title = processed.title
+        content = processed.content
+        diagnostics = sourceDiagnostics + processed.diagnostics
+        hasLoadedCurrentChapter = true
+    }
+
+    func load(rules: [ReplaceRule], forceRefresh: Bool = false, prefetchNextChapter: Bool = true) async {
+        guard let chapter = currentChapter, !isLoading else { return }
         let requestedIndex = currentIndex
         let requestedGeneration = chapterLoadGeneration
+        if let stamp = initialContentStamp {
+            initialContentStamp = nil
+            if !chapterCache.isCurrent(stamp) || readingRules != (usesReplaceRules ? rules : []) {
+                hasLoadedCurrentChapter = false
+                content = ""
+            }
+        }
+        updateReadingRules(rules)
         if forceRefresh {
+            preparedChapters.removeAll()
+            cancelPreload()
             pendingSourceContent = nil
             clearContinuousReading()
             content = ""
-            paragraphs = []
             diagnostics = []
             hasLoadedCurrentChapter = false
         }
+        preloadCount = source != nil && prefetchNextChapter ? settingsStore.settings.prefetchChapters : 0
+        if !content.isEmpty {
+            if hasLoadedCurrentChapter, currentChapterError == nil { schedulePreload() }
+            return
+        }
         isLoading = true
         defer {
-            if requestedGeneration == chapterLoadGeneration { isLoading = false }
+            if requestedGeneration == chapterLoadGeneration {
+                isLoading = false
+                isWaitingForSource = false
+            }
         }
         let report: ChapterContentReport
         let fromCache: Bool
+        var stamp: ChapterContentStamp?
         if sourceCacheNeedsInvalidation {
             await contentCoordinator.invalidate(bookURL: book.bookUrl)
             guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
@@ -376,17 +691,28 @@ final class ReaderViewModel: ObservableObject {
             pendingSourceContent = nil
             fromCache = false
             report = verified
-            await contentCoordinator.saveContent(verified, book: book, chapter: chapter, source: source)
+            stamp = await contentCoordinator.saveContent(verified, book: book, chapter: chapter, source: source)
         } else if let source {
             let nextURL = nextReadableChapter(after: requestedIndex)?.url
-            let result = await contentCoordinator.load(
-                book: book,
-                chapter: chapter,
-                source: source,
-                nextChapterURL: nextURL,
-                forceRefresh: forceRefresh
-            )
+            let result: CoordinatedChapterContent
+            let pending = forceRefresh ? nil : upcomingRequests[chapter.url]
+            if !forceRefresh, let cached = await contentCoordinator.cachedContent(book: book, chapter: chapter, source: source) {
+                result = cached
+            } else {
+                guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
+                isWaitingForSource = true
+                if let pending {
+                    cancelPreload(keeping: [chapter.url])
+                    result = await pending.value
+                } else {
+                    // Give the newly selected chapter the source's request slot.
+                    cancelPreload(keeping: [])
+                    result = await contentCoordinator.load(book: book, chapter: chapter, source: source,
+                                                           nextChapterURL: nextURL, forceRefresh: forceRefresh)
+                }
+            }
             fromCache = result.loadedFromCache
+            stamp = result.stamp
             report = result.report
         } else {
             fromCache = false
@@ -401,21 +727,20 @@ final class ReaderViewModel: ObservableObject {
             }
         }
         guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
-        loadedFromCache = fromCache
-        if prefetchNextChapter, let source { schedulePreload(after: requestedIndex, source: source) }
-        hasLoadedCurrentChapter = true
-        var effectiveChapter = chapter
-        if let resolvedTitle = report.title { effectiveChapter.title = resolvedTitle }
-        let processed = sanitizer.process(
-            book: book,
-            chapter: effectiveChapter,
-            content: report.content,
-            rules: usesReplaceRules ? rules : []
-        )
-        title = processed.title
-        content = processed.content
-        paragraphs = Self.makeParagraphs(processed.content)
-        diagnostics = report.diagnostics + processed.diagnostics
+        let processed = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : [])
+        guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
+        display(processed, diagnostics: report.diagnostics, cached: fromCache)
+        if let stamp, report.diagnostics.isEmpty { rememberPrepared(processed, chapter: chapter, stamp: stamp) }
+        if !content.isEmpty, !diagnostics.contains(where: { $0.severity == .error }) {
+            schedulePreload()
+        }
+    }
+
+    private nonisolated static func process(_ report: ChapterContentReport, book: Book, chapter: BookChapter,
+                                            rules: [ReplaceRule]) async -> ContentProcessingReport {
+        var chapter = chapter
+        if let title = report.title { chapter.title = title }
+        return ContentSanitizer().process(book: book, chapter: chapter, content: report.content, rules: rules, previewChanges: true)
     }
 
     func prepareAdjacentWindows() {
@@ -444,10 +769,10 @@ final class ReaderViewModel: ObservableObject {
         let needsPrevious = previousIndex != nil && !isPreviousWindowReady
         let needsNext = nextIndex != nil && !isContinuationWindowReady
 
-        async let previousValue: (title: String, content: String, error: String?, fromCache: Bool)? = needsPrevious
+        async let previousValue: (title: String, content: String, error: String?, changes: [RuleChangePreview])? = needsPrevious
             ? loadAdjacentChapter(chapters[previousIndex!], rules: rules)
             : nil
-        async let nextValue: (title: String, content: String, error: String?, fromCache: Bool)? = needsNext
+        async let nextValue: (title: String, content: String, error: String?, changes: [RuleChangePreview])? = needsNext
             ? loadAdjacentChapter(chapters[nextIndex!], rules: rules)
             : nil
         let resolvedNext = await nextValue
@@ -455,6 +780,7 @@ final class ReaderViewModel: ObservableObject {
         if continuationLoadedIndex == nextIndex, needsNext {
             continuationTitle = resolvedNext?.title ?? nextIndex.map { chapters[$0].title } ?? ""
             continuationContent = resolvedNext?.content ?? ""
+            continuationChanges = resolvedNext?.changes ?? []
             isContinuationWindowReady = true
         }
         let resolvedPrevious = await previousValue
@@ -462,6 +788,7 @@ final class ReaderViewModel: ObservableObject {
         if previousLoadedIndex == previousIndex, needsPrevious {
             previousTitle = resolvedPrevious?.title ?? previousIndex.map { chapters[$0].title } ?? ""
             previousContent = resolvedPrevious?.content ?? ""
+            previousChanges = resolvedPrevious?.changes ?? []
             isPreviousWindowReady = true
         }
     }
@@ -470,60 +797,48 @@ final class ReaderViewModel: ObservableObject {
         _ chapter: BookChapter,
         rules: [ReplaceRule],
         forceRefresh: Bool = false
-    ) async -> (title: String, content: String, error: String?, fromCache: Bool) {
+    ) async -> (title: String, content: String, error: String?, changes: [RuleChangePreview]) {
+        if !forceRefresh, rules == readingRules, let prepared = preparedContent(for: chapter) {
+            return (prepared.body.title, prepared.body.content, nil, prepared.body.changes)
+        }
         let report: ChapterContentReport
-        let fromCache: Bool
+        var stamp: ChapterContentStamp?
         if let demoChapterContent {
-            fromCache = true
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-uiScrollRegression") {
-                // Let the UI regression cover a response arriving after the
-                // finger lifts, while the reader is still decelerating.
-                let delay: UInt64 = ProcessInfo.processInfo.arguments.contains("-uiDelayedScrollLoads")
-                    ? 350_000_000 : 80_000_000
-                try? await Task.sleep(nanoseconds: delay)
+                try? await Task.sleep(nanoseconds: 80_000_000)
             }
             #endif
             report = .init(title: chapter.title, content: demoChapterContent)
         } else if let source {
-            let result = await contentCoordinator.load(
-                book: book,
-                chapter: chapter,
-                source: source,
-                nextChapterURL: nextReadableChapter(after: chapter.index)?.url,
-                forceRefresh: forceRefresh
-            )
+            let job = ChapterCacheJob(chapter: chapter, nextChapterURL: nextReadableChapter(after: chapter.index)?.url)
+            let result = await upcomingContent(for: job, source: source, priority: .userInitiated, forceRefresh: forceRefresh)
             report = result.report
-            fromCache = result.loadedFromCache
+            stamp = result.stamp
         } else {
-            fromCache = false
             do {
                 report = try await Task.detached { [localService, book, chapter] in
                     try localService.loadContent(book: book, chapter: chapter)
                 }.value
             } catch {
-                return (chapter.title, "", error.localizedDescription, false)
+                return (chapter.title, "", error.localizedDescription, [])
             }
         }
-        var effectiveChapter = chapter
-        if let resolvedTitle = report.title { effectiveChapter.title = resolvedTitle }
-        let processed = sanitizer.process(
-            book: book,
-            chapter: effectiveChapter,
-            content: report.content,
-            rules: usesReplaceRules ? rules : []
-        )
+        let processed = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : [])
         let error = (report.diagnostics + processed.diagnostics).first(where: { $0.severity == .error })?.message
             ?? (processed.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && source != nil && !chapter.isVolume
                 ? "当前书源没有返回正文。" : nil)
-        return (processed.title, processed.content, error, fromCache)
+        if let stamp, error == nil, report.diagnostics.isEmpty, rules == readingRules {
+            rememberPrepared(processed, chapter: chapter, stamp: stamp)
+        }
+        return (processed.title, processed.content, error, processed.changes)
     }
 
     func saveEditedContent(_ value: String) async throws {
         guard let chapter = currentChapter, source != nil else { return }
+        preparedChapters.removeValue(forKey: chapter)
         try await contentCoordinator.saveEditedContent(book: book, chapter: chapter, title: title, content: value)
         content = value
-        paragraphs = Self.makeParagraphs(value)
         loadedFromCache = true
         if let slot = scrollChapters.firstIndex(where: { $0.id == currentIndex }) {
             scrollChapters[slot] = scrollChapterForCurrentContent()
@@ -534,12 +849,8 @@ final class ReaderViewModel: ObservableObject {
         guard let chapter = nextReadableChapter(after: currentIndex) else { return nil }
         let report: ChapterContentReport
         if let source {
-            report = await contentCoordinator.load(
-                book: book,
-                chapter: chapter,
-                source: source,
-                nextChapterURL: nextReadableChapter(after: chapter.index)?.url
-            ).report
+            let job = ChapterCacheJob(chapter: chapter, nextChapterURL: nextReadableChapter(after: chapter.index)?.url)
+            report = await upcomingContent(for: job, source: source, priority: .userInitiated).report
         } else {
             do {
                 report = try await Task.detached { [localService, book, chapter] in
@@ -549,20 +860,23 @@ final class ReaderViewModel: ObservableObject {
                 return nil
             }
         }
-        var effectiveChapter = chapter
-        if let resolvedTitle = report.title { effectiveChapter.title = resolvedTitle }
-        let value = sanitizer.process(
-            book: book,
-            chapter: effectiveChapter,
-            content: report.content,
-            rules: usesReplaceRules ? rules : []
-        ).content
+        let value = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : []).content
         return value.isEmpty ? nil : value
     }
 
     @discardableResult
+    func setRule(_ id: Int64, disabled: Bool, position: Int) -> Book {
+        var config = book.readConfig ?? BookReadConfig()
+        var excluded = config.disabledReplaceRuleIDs ?? []
+        if disabled { excluded.insert(id) } else { excluded.remove(id) }
+        config.disabledReplaceRuleIDs = excluded.isEmpty ? nil : excluded
+        book.readConfig = config
+        invalidateProcessedContent(position: position)
+        return book
+    }
+
+    @discardableResult
     func toggleReplaceRules(position: Int? = nil) -> Book {
-        if isLoading { refreshAfterRuleChange = true }
         var config = book.readConfig ?? BookReadConfig()
         config.useReplaceRule = !usesReplaceRules
         book.readConfig = config
@@ -580,9 +894,12 @@ final class ReaderViewModel: ObservableObject {
     }
 
     private func invalidateProcessedContent(position: Int?) {
+        preloadTask?.cancel()
+        previousPreparation?.cancel()
+        preparedChapters.removeAll()
+        isWaitingForSource = false
         content = ""
         pendingSourceContent = nil
-        paragraphs = []
         diagnostics = []
         loadedFromCache = false
         hasLoadedCurrentChapter = false
@@ -611,81 +928,6 @@ final class ReaderViewModel: ObservableObject {
     func goPrevious(position: Int = 0) { if let value = navigationIndex(direction: -1) { select(index: value, position: position) } }
     func goNext(position: Int = 0) { if let value = navigationIndex(direction: 1) { select(index: value, position: position) } }
 
-    @discardableResult
-    func turnPagedChapter(direction: Int, rules: [ReplaceRule]) async -> Bool {
-        guard let prepared = await preparePagedChapter(direction: direction, rules: rules) else { return false }
-        return commitPagedChapter(prepared)
-    }
-
-    func preparePagedChapter(direction: Int, rules: [ReplaceRule]) async -> ReaderPreparedChapter? {
-        guard direction == 1 || direction == -1, pagedChapterDirection == nil, let target = navigationIndex(direction: direction),
-              hasLoadedCurrentChapter else { return nil }
-        let generation = chapterLoadGeneration
-        let index = currentIndex
-        pagedRequestGeneration &+= 1
-        let request = pagedRequestGeneration
-        pagedChapterDirection = direction
-        pagedChapterError = nil
-        showsPagedChapterLoading = false
-        let loadingIndicator = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 150_000_000) }
-            catch { return }
-            guard let self, !Task.isCancelled, self.pagedRequestGeneration == request else { return }
-            self.showsPagedChapterLoading = true
-        }
-        defer {
-            loadingIndicator.cancel()
-            if pagedRequestGeneration == request { showsPagedChapterLoading = false }
-        }
-        let prepared = await loadAdjacentChapter(chapters[target], rules: rules)
-        guard !Task.isCancelled, chapterLoadGeneration == generation, currentIndex == index,
-              pagedRequestGeneration == request else {
-            if pagedRequestGeneration == request { pagedChapterDirection = nil }
-            return nil
-        }
-        if let error = prepared.error {
-            pagedChapterDirection = nil
-            pagedChapterError = error
-            return nil
-        }
-        return .init(request: request, generation: generation, fromIndex: index, targetIndex: target,
-                     direction: direction, title: prepared.title, content: prepared.content, fromCache: prepared.fromCache)
-    }
-
-    @discardableResult
-    func commitPagedChapter(_ prepared: ReaderPreparedChapter) -> Bool {
-        guard prepared.request == pagedRequestGeneration, prepared.generation == chapterLoadGeneration,
-              prepared.fromIndex == currentIndex, pagedChapterDirection == prepared.direction else { return false }
-        // Keep the existing document visible until a complete, matching chapter is ready.
-        clearAdjacentChapters()
-        currentIndex = prepared.targetIndex
-        title = prepared.title
-        content = prepared.content
-        paragraphs = Self.makeParagraphs(prepared.content)
-        diagnostics = []
-        requestedPosition = prepared.direction > 0 ? 0 : max(prepared.content.utf16.count - 1, 0)
-        loadedFromCache = prepared.fromCache
-        hasLoadedCurrentChapter = true
-        chapterLoadGeneration &+= 1
-        chapterTransition = .init(id: chapterLoadGeneration, direction: prepared.direction)
-        pagedChapterDirection = nil
-        if let source { schedulePreload(after: currentIndex, source: source) }
-        return true
-    }
-
-    func cancelPagedChapterTurn() {
-        pagedRequestGeneration &+= 1
-        pagedChapterDirection = nil
-        showsPagedChapterLoading = false
-        pagedChapterError = nil
-    }
-
-    func cancelPreloading() {
-        preloadTask?.cancel()
-        preloadTask = nil
-        cancelPagedChapterTurn()
-    }
-
     func promoteContinuation(position: Int) {
         guard let value = navigationIndex(direction: 1), hasContinuationWindow else {
             return
@@ -696,8 +938,9 @@ final class ReaderViewModel: ObservableObject {
         let promotedContentResolved = isContinuationWindowReady
         currentIndex = value
         title = continuationTitle.isEmpty ? chapters[value].title : continuationTitle
+        previousChanges = changePreviews
+        changePreviews = promotedContentResolved ? continuationChanges : []
         content = continuationContent
-        paragraphs = Self.makeParagraphs(continuationContent)
         diagnostics = []
         requestedPosition = max(position, 0)
         loadedFromCache = promotedContentResolved
@@ -712,6 +955,7 @@ final class ReaderViewModel: ObservableObject {
         isContinuationWindowReady = false
         isLoading = false
         chapterLoadGeneration &+= 1
+        if promotedContentResolved { displayedChapterGeneration = chapterLoadGeneration }
     }
 
     func promotePrevious(position: Int) {
@@ -722,8 +966,9 @@ final class ReaderViewModel: ObservableObject {
         let promotedContentResolved = isPreviousWindowReady
         currentIndex = value
         title = previousTitle.isEmpty ? chapters[value].title : previousTitle
+        continuationChanges = changePreviews
+        changePreviews = promotedContentResolved ? previousChanges : []
         content = previousContent
-        paragraphs = Self.makeParagraphs(previousContent)
         diagnostics = []
         requestedPosition = max(position, 0)
         loadedFromCache = promotedContentResolved
@@ -738,28 +983,46 @@ final class ReaderViewModel: ObservableObject {
         isPreviousWindowReady = false
         isLoading = false
         chapterLoadGeneration &+= 1
+        if promotedContentResolved { displayedChapterGeneration = chapterLoadGeneration }
     }
 
     func select(index: Int, position: Int = 0) {
         guard chapters.indices.contains(index), !chapters[index].isVolume else { return }
-        cancelPreloading()
-        chapterTransition = nil
+        var reusable = Set([chapters[index].url])
+        if !upcomingRequests.isEmpty, let number = directory.rows[index].number {
+            let upcoming = directory.readableIndices.dropFirst(number).prefix(preloadCount)
+            reusable.formUnion(upcoming.map { chapters[$0].url })
+        }
+        cancelPreload(keeping: reusable)
+        let target = chapters[index]
+        let prepared = preparedContent(for: target)
         currentIndex = index
         pendingSourceContent = nil
-        title = chapters[index].title
-        content = ""
-        paragraphs = []
-        diagnostics = []
         requestedPosition = max(position, 0)
-        loadedFromCache = false
-        hasLoadedCurrentChapter = false
-        clearAdjacentChapters()
+        let keepWindow = prepared.map { prepared in
+            scrollChapters.contains {
+                $0.id == index && $0.error == nil && $0.content == prepared.body.content && $0.title == prepared.body.title
+            }
+        } ?? false
+        clearAdjacentChapters(keepingWindow: keepWindow)
         isLoading = false
+        isWaitingForSource = false
         chapterLoadGeneration &+= 1
+        initialContentStamp = prepared?.stamp
+        if let prepared {
+            requestedPosition = min(requestedPosition, max(0, prepared.body.content.utf16.count - 1))
+            display(prepared.body, diagnostics: [], cached: true)
+        } else {
+            title = target.title
+            content = ""
+            diagnostics = []
+            loadedFromCache = false
+            hasLoadedCurrentChapter = false
+        }
     }
 
-    private func clearAdjacentChapters() {
-        clearContinuousReading()
+    private func clearAdjacentChapters(keepingWindow: Bool = false) {
+        clearContinuousReading(keepingWindow: keepingWindow)
         previousLoadedIndex = nil
         previousTitle = ""
         previousContent = ""
@@ -774,7 +1037,21 @@ final class ReaderViewModel: ObservableObject {
         paragraphs.last(where: { $0.id <= position })?.id ?? paragraphs.first?.id
     }
 
-    private func navigationIndex(direction: Int) -> Int? {
+    /// Peeking across a boundary can be cancelled. Reuse prepared online text
+    /// or read a local chapter without starting a source request or running dynamic rules.
+    func pageTurnPreview(at index: Int) async -> ReaderScrollChapter? {
+        guard chapters.indices.contains(index), canReuseProcessedContent else { return nil }
+        let chapter = chapters[index]
+        if let prepared = preparedContent(for: chapter) {
+            return .init(id: index, title: prepared.body.title, content: prepared.body.content)
+        }
+        guard source == nil else { return nil }
+        let preview = await loadAdjacentChapter(chapter, rules: readingRules)
+        guard !Task.isCancelled, preview.error == nil, !preview.content.isEmpty else { return nil }
+        return .init(id: index, title: preview.title, content: preview.content)
+    }
+
+    func navigationIndex(direction: Int) -> Int? {
         readableIndex(from: currentIndex, direction: direction)
     }
 
@@ -796,112 +1073,176 @@ final class ReaderViewModel: ObservableObject {
         return nil
     }
 
-    private func startCaching(limit: Int?) {
-        guard let source else { return }
-        cancelCaching()
-        let jobs = ChapterCachePlanner.plan(chapters: chapters, startIndex: currentIndex, limit: limit)
-        guard !jobs.isEmpty else { return }
-        isCaching = true
-        cacheCompleted = 0
-        cacheTotal = jobs.count
-        cacheFailed = 0
-        cacheError = nil
-        let generation = cacheGeneration
-        let coordinator = contentCoordinator
-        let currentBook = book
-        let currentSource = source
-        cacheTask = Task.detached(priority: .utility) { [weak self] in
-            var completed = 0
-            var failed = 0
-            var available: Set<String> = []
-            var firstError: String?
-            var lastUpdate = ProcessInfo.processInfo.systemUptime
-            await withTaskGroup(of: (String, ChapterPrefetchResult).self) { group in
-                var next = 0
-                func enqueue() {
-                    guard next < jobs.count else { return }
-                    let job = jobs[next]
-                    next += 1
-                    group.addTask {
-                        let result = await coordinator.prefetchResult(
-                            book: currentBook,
-                            chapter: job.chapter,
-                            source: currentSource,
-                            nextChapterURL: job.nextChapterURL
-                        )
-                        return (job.chapter.url, result)
-                    }
-                }
-                for _ in 0..<min(3, jobs.count) { enqueue() }
-                while let (url, result) = await group.next() {
-                    guard !Task.isCancelled else {
-                        group.cancelAll()
-                        break
-                    }
-                    completed += 1
-                    if result.isAvailable { available.insert(url) }
-                    else if case let .failed(reason) = result {
-                        failed += 1
-                        if firstError == nil { firstError = reason }
-                    }
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if now - lastUpdate >= 0.25 {
-                        guard await self?.publishCacheProgress(generation: generation, completed: completed,
-                            failed: failed, available: available, error: firstError) == true else {
-                            group.cancelAll()
-                            break
-                        }
-                        lastUpdate = now
-                    }
-                    enqueue()
-                }
+    @discardableResult
+    func checkForNewChapters(using library: BookLibraryModel,
+                             position: @escaping @MainActor () -> Int) -> Task<Void, Never>? {
+        if let directoryUpdateTask { return directoryUpdateTask }
+        guard let source, book.canUpdate, hasLoadedCurrentChapter, !content.isEmpty, currentChapterError == nil,
+              directory.readableIndices.count - currentChapterNumber <= 5 else { return nil }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let lastCheck = max(book.lastCheckTime, lastDirectoryCheck)
+        guard lastCheck > now || now - lastCheck >= 300_000 else { return nil }
+        lastDirectoryCheck = now
+        let original = book
+        let wasShelved = library.contains(original)
+        let task = Task(priority: .utility) { [weak self] in
+            defer { if !Task.isCancelled { self?.directoryUpdateTask = nil } }
+            let report = await library.updateCoordinator.refresh(book: original, source: source, persistDirectory: false)
+            guard !Task.isCancelled, let self, report.refreshed, report.book.origin == source.id,
+                  let last = chapters.last(where: { !$0.isVolume }),
+                  let lastInUpdate = Self.match(last, in: report.chapters),
+                  report.chapters.dropFirst(lastInUpdate + 1).contains(where: { !$0.isVolume }),
+                  let currentChapter, Self.match(currentChapter, in: report.chapters) != nil else { return }
+            if wasShelved || library.contains(original) {
+                guard await library.commitPreparedUpdate(requestedBook: original, report: report) else { return }
+            } else if original.bookUrl != report.book.bookUrl {
+                // Some sources rotate the book URL in their update script.
+                // Keep already-downloaded chapters when reading an unshelved search result.
+                await contentCoordinator.copyContents(from: original, chapters: chapters, to: report.book, chapters: report.chapters)
             }
+            guard !Task.isCancelled, let visible = self.currentChapter,
+                  let index = Self.match(visible, in: report.chapters) else { return }
+            let offset = position()
+            let appended = original.bookUrl == report.book.bookUrl && chapters.count <= report.chapters.count
+                && zip(chapters, report.chapters).allSatisfy { $0.url == $1.url && $0.isVolume == $1.isVolume }
+            var updated = BookUpdateMerger().applyingPreparation(original: original, current: book, prepared: report.book)
+            updated.totalChapterNum = report.chapters.count
+            updated.latestChapterTitle = report.book.latestChapterTitle
+            updated.latestChapterTime = report.book.latestChapterTime
+            updated.lastCheckTime = report.book.lastCheckTime
+            updated.durChapterIndex = index
+            updated.durChapterTitle = report.chapters[index].title
+            updated.durChapterPos = offset
+            chapters = report.chapters
+            book = updated
+            if appended {
+                schedulePreload()
+            } else {
+                cancelPreload()
+                select(index: index, position: offset)
+            }
+        }
+        directoryUpdateTask = task
+        return task
+    }
+
+    private static func match(_ chapter: BookChapter, in updated: [BookChapter]) -> Int? {
+        if let index = updated.firstIndex(where: { $0.url == chapter.url && $0.isVolume == chapter.isVolume }) { return index }
+        return updated.indices.filter { updated[$0].title == chapter.title && updated[$0].isVolume == chapter.isVolume }
+            .min { abs($0 - chapter.index) < abs($1 - chapter.index) }
+    }
+
+    func stopBackgroundReading() {
+        if let directoryUpdateTask {
+            directoryUpdateTask.cancel()
+            self.directoryUpdateTask = nil
+            lastDirectoryCheck = 0
+        }
+        cancelPreload()
+    }
+
+    private func schedulePreload() {
+        preloadTask?.cancel()
+        previousPreparation?.cancel()
+        if let source, canReuseProcessedContent, let previous = navigationIndex(direction: -1).map({ chapters[$0] }),
+           preparedContent(for: previous) == nil {
+            previousPreparation = Task(priority: .utility) { [weak self, book, contentCoordinator, readingRules] in
+                guard !Task.isCancelled, let result = await contentCoordinator.cachedContent(book: book, chapter: previous, source: source),
+                      let stamp = result.stamp, !Task.isCancelled else { return }
+                let processed = await Self.process(result.report, book: book, chapter: previous, rules: readingRules)
+                guard let self, self.readingRules == readingRules else { return }
+                self.rememberPrepared(processed, chapter: previous, stamp: stamp)
+            }
+        }
+        let start = currentIndex + 1
+        guard let source, preloadCount > 0, start < chapters.count else { return }
+        preloadTask = Task.detached(priority: .utility) { [weak self, book, chapters, preloadCount, readingRules] in
             guard !Task.isCancelled else { return }
-            guard await self?.publishCacheProgress(generation: generation, completed: completed,
-                failed: failed, available: available, error: firstError) == true else { return }
-            await self?.finishCaching(generation: generation)
+            let jobs = ChapterCachePlanner.plan(chapters: chapters, startIndex: start, limit: preloadCount)
+            for job in jobs {
+                guard !Task.isCancelled, let self else { return }
+                if await self.preparedContent(for: job.chapter) != nil { continue }
+                let result = await self.upcomingContent(for: job, source: source, priority: .utility)
+                guard !Task.isCancelled else { return }
+                // Script replacements can depend on the time or other mutable book state.
+                guard let stamp = result.stamp, !result.report.content.isEmpty, result.report.diagnostics.isEmpty,
+                      !readingRules.contains(where: { $0.isEnabled && $0.replacement.hasPrefix("@js:") }) else { continue }
+                let processed = await Self.process(result.report, book: book, chapter: job.chapter, rules: readingRules)
+                await self.rememberPrepared(processed, chapter: job.chapter, stamp: stamp)
+            }
         }
     }
 
-    private func publishCacheProgress(generation: Int, completed: Int, failed: Int,
-                                      available: Set<String>, error: String?) -> Bool {
-        guard generation == cacheGeneration, isCaching else { return false }
-        cacheCompleted = completed
-        cacheFailed = failed
-        cacheError = error
-        if !available.isSubset(of: cachedChapterURLs) { cachedChapterURLs.formUnion(available) }
-        return true
+    private func preparedContent(for chapter: BookChapter) -> (body: ContentProcessingReport, stamp: ChapterContentStamp)? {
+        guard let prepared = preparedChapters[chapter], chapterCache.isCurrent(prepared.stamp) else { return nil }
+        return prepared
     }
 
-    private func finishCaching(generation: Int) async {
-        guard generation == cacheGeneration else { return }
-        isCaching = false
-        cacheTask = nil
-        await refreshCachedChapters()
+    private var canReuseProcessedContent: Bool {
+        !readingRules.contains { $0.isEnabled && $0.replacement.hasPrefix("@js:") }
     }
 
-    private func schedulePreload(after index: Int, source: BookSource) {
+    private func rememberPrepared(_ processed: ContentProcessingReport, chapter: BookChapter, stamp: ChapterContentStamp) {
+        guard !Task.isCancelled, canReuseProcessedContent, chapterCache.isCurrent(stamp),
+              !processed.content.isEmpty, processed.diagnostics.isEmpty else { return }
+        preparedChapters[chapter] = (processed, stamp)
+        while preparedChapters.count > max(preloadCount, 1) + 2
+                || preparedChapters.values.reduce(0, { $0 + $1.body.content.utf8.count }) > 4 * 1024 * 1024 {
+            let oldest = preparedChapters.keys.min { $0.index < $1.index }
+            let previousIndex = navigationIndex(direction: -1) ?? currentIndex
+            if let oldest, oldest.index < previousIndex {
+                preparedChapters.removeValue(forKey: oldest)
+            } else if let farthest = preparedChapters.keys.max(by: { abs($0.index - currentIndex) < abs($1.index - currentIndex) }) {
+                preparedChapters.removeValue(forKey: farthest)
+            } else { break }
+        }
+    }
+
+    // Scrolling can ask for the same chapter while the disk prefetch is still fetching it.
+    private func upcomingContent(for job: ChapterCacheJob, source: BookSource,
+                                 priority: TaskPriority, forceRefresh: Bool = false) async -> CoordinatedChapterContent {
+        guard !Task.isCancelled else { return .init(report: .init(), loadedFromCache: false) }
+        let url = job.chapter.url
+        if forceRefresh { upcomingRequests.removeValue(forKey: url)?.cancel() }
+        if let pending = upcomingRequests[url] { return await pending.value }
+        let request = Task.detached(priority: priority) { [book, contentCoordinator] in
+            await contentCoordinator.load(book: book, chapter: job.chapter, source: source,
+                                          nextChapterURL: job.nextChapterURL, forceRefresh: forceRefresh)
+        }
+        upcomingRequests[url] = request
+        let content = await request.value
+        if upcomingRequests[url] == request { upcomingRequests.removeValue(forKey: url) }
+        return content
+    }
+
+    func cancelPreload() {
+        preloadCount = 0
+        cancelPreload(keeping: [])
+    }
+
+    private func cancelPreload(keeping urls: Set<String>) {
+        previousPreparation?.cancel()
+        previousPreparation = nil
         preloadTask?.cancel()
         preloadTask = nil
-        let count = prefetchLimit ?? ApplicationSettingsStore.shared.settings.prefetchChapters
-        let jobs = ChapterCachePlanner.plan(chapters: chapters, startIndex: index + 1, limit: count)
-        guard index + 1 < chapters.count, !jobs.isEmpty else { return }
-        preloadTask = Task { [book, contentCoordinator] in
-            for job in jobs {
-                guard !Task.isCancelled else { return }
-                await contentCoordinator.prefetch(book: book, chapter: job.chapter, source: source, nextChapterURL: job.nextChapterURL)
-            }
+        for (url, request) in upcomingRequests where !urls.contains(url) {
+            request.cancel()
+            upcomingRequests.removeValue(forKey: url)
         }
     }
 
     private static func makeParagraphs(_ content: String) -> [ReaderParagraph] {
+        let media = ChapterInlineMedia(content)
+        let body = content as NSString
         var position = 0
         var output: [ReaderParagraph] = []
         for line in content.components(separatedBy: .newlines) {
-            if !line.isEmpty { output.append(.init(id: position, text: line)) }
+            let text = media.items.isEmpty ? line : media.textForReading(body, range: NSRange(location: position, length: line.utf16.count))
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                output.append(.init(id: position, text: text))
+            }
             position += line.utf16.count + 1
         }
-        if output.isEmpty, !content.isEmpty { output.append(.init(id: 0, text: content)) }
         return output
     }
 

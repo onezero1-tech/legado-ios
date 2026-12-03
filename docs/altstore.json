@@ -36,20 +36,20 @@
       ],
       "versions": [
         {
-          "version": "0.1.15",
-          "buildVersion": "21",
-          "date": "2026-11-13T08:27:53Z",
-          "localizedDescription": "小浣熊阅读 **0.1.15**，构建号 **21**，支持 **iOS / iPadOS 15.0 及以上**。\n\n## 更新内容\n\n- 更新发现页、书架空状态、书源管理、阅读记录和阅读统计的布局及插画，保留原生导航。\n- 书源多选支持批量删除和数量确认，改善小屏工具栏排版。感谢 [arno721](https://github.com/arno721) 的贡献（[#12](https://github.com/Aminark/legado-ios/pull/12)）。\n- 支持漫画图片按顺序阅读、失败重试、上下章和位置恢复，兼容常见懒加载图片及请求头规则。\n- 完善搜索与发现的分页、登录请求头、过期请求隔离和详情回退，支持 `yuedu` 导入链接。\n- 完善书架分组排序、追更过滤、自定义顺序及换源保存，修复目录和阅读进度在失败或并发操作时互相覆盖的问题。\n- 改善更新前脚本、目录、正文和嵌套规则兼容，保留图片地址和副文内容。\n- 支持 TXT 重新分章与单书段落重排，完善编码识别、目录规则和阅读位置恢复。\n- 完善 RSS 文章变量、规则桥接、分页和持久化处理。\n\n## 下载安装\n\n下载附件 **`legado-ios-v0.1.15-build21-unsigned.ipa`**，使用自己的签名工具安装。\n\nAltStore、SideStore 或 LiveContainer 用户可刷新[官方应用源](https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json)。\n\n`Source code (zip / tar.gz)` 是源码，不能直接安装。附件 `SHA256SUMS` 可用于核对 IPA 完整性。\n\n## 兼容与验证\n\n本次代码通过 533 项核心及页面模型测试、32 项阅读器测试、8 项关键界面和业务流程测试、8 项脚本测试。界面流程在 iOS 18.3 独立模拟器完成，覆盖漫画图片重试、段落重排、搜索分页到正文、RSS 搜索与收藏等路径。发布包完成 iPhoneOS Release 归档、版本/架构校验和 SHA-256 完整性校验。\n\n测试使用自造响应和独立模拟器；iOS 15 真机及真实第三方书源尚未全面验证。漫画的自定义 `imageDecode` 脚本与离线图片下载尚不支持，EPUB 仅支持无 DRM 文件。\n\n若遇到问题，请在 [Issues](https://github.com/Aminark/legado-ios/issues) 附上设备、系统版本和复现步骤。\n\n**小浣熊阅读不提供、内置或分发网络书源，也不提供在线书库；书源需自行导入。**\n",
-          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.15/legado-ios-v0.1.15-build21-unsigned.ipa",
-          "size": 16291029,
+          "version": "0.1.19",
+          "buildVersion": "34",
+          "date": "2026-12-02T02:22:30Z",
+          "localizedDescription": "小浣熊阅读 0.1.19（构建 34），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 修复本地 TTS 读完一章后停播的问题。系统语音和 MeloTTS 离线语音均可在后台继续读下一章，按页朗读也能自动跨章。\n- 改进书源搜索与换源预览，降低批量测源时的内存占用。\n- 支持返回跳转前的阅读位置、按书调整净化规则、补齐离线插图，以及通过 WebDAV 与安卓阅读同步单本进度。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。同页的 SHA256SUMS 可用于校验下载文件。朗读跨章已通过模拟器验证，尚未进行真机安装验证。在线阅读请自行导入书源。\n",
+          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.19/legado-ios-v0.1.19-build34-unsigned.ipa",
+          "size": 30192620,
           "minOSVersion": "15.0"
         }
       ],
-      "version": "0.1.15",
-      "versionDate": "2026-11-13T08:27:53Z",
-      "versionDescription": "小浣熊阅读 **0.1.15**，构建号 **21**，支持 **iOS / iPadOS 15.0 及以上**。\n\n## 更新内容\n\n- 更新发现页、书架空状态、书源管理、阅读记录和阅读统计的布局及插画，保留原生导航。\n- 书源多选支持批量删除和数量确认，改善小屏工具栏排版。感谢 [arno721](https://github.com/arno721) 的贡献（[#12](https://github.com/Aminark/legado-ios/pull/12)）。\n- 支持漫画图片按顺序阅读、失败重试、上下章和位置恢复，兼容常见懒加载图片及请求头规则。\n- 完善搜索与发现的分页、登录请求头、过期请求隔离和详情回退，支持 `yuedu` 导入链接。\n- 完善书架分组排序、追更过滤、自定义顺序及换源保存，修复目录和阅读进度在失败或并发操作时互相覆盖的问题。\n- 改善更新前脚本、目录、正文和嵌套规则兼容，保留图片地址和副文内容。\n- 支持 TXT 重新分章与单书段落重排，完善编码识别、目录规则和阅读位置恢复。\n- 完善 RSS 文章变量、规则桥接、分页和持久化处理。\n\n## 下载安装\n\n下载附件 **`legado-ios-v0.1.15-build21-unsigned.ipa`**，使用自己的签名工具安装。\n\nAltStore、SideStore 或 LiveContainer 用户可刷新[官方应用源](https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json)。\n\n`Source code (zip / tar.gz)` 是源码，不能直接安装。附件 `SHA256SUMS` 可用于核对 IPA 完整性。\n\n## 兼容与验证\n\n本次代码通过 533 项核心及页面模型测试、32 项阅读器测试、8 项关键界面和业务流程测试、8 项脚本测试。界面流程在 iOS 18.3 独立模拟器完成，覆盖漫画图片重试、段落重排、搜索分页到正文、RSS 搜索与收藏等路径。发布包完成 iPhoneOS Release 归档、版本/架构校验和 SHA-256 完整性校验。\n\n测试使用自造响应和独立模拟器；iOS 15 真机及真实第三方书源尚未全面验证。漫画的自定义 `imageDecode` 脚本与离线图片下载尚不支持，EPUB 仅支持无 DRM 文件。\n\n若遇到问题，请在 [Issues](https://github.com/Aminark/legado-ios/issues) 附上设备、系统版本和复现步骤。\n\n**小浣熊阅读不提供、内置或分发网络书源，也不提供在线书库；书源需自行导入。**\n",
-      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.15/legado-ios-v0.1.15-build21-unsigned.ipa",
-      "size": 16291029,
+      "version": "0.1.19",
+      "versionDate": "2026-12-02T02:22:30Z",
+      "versionDescription": "小浣熊阅读 0.1.19（构建 34），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 修复本地 TTS 读完一章后停播的问题。系统语音和 MeloTTS 离线语音均可在后台继续读下一章，按页朗读也能自动跨章。\n- 改进书源搜索与换源预览，降低批量测源时的内存占用。\n- 支持返回跳转前的阅读位置、按书调整净化规则、补齐离线插图，以及通过 WebDAV 与安卓阅读同步单本进度。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。同页的 SHA256SUMS 可用于校验下载文件。朗读跨章已通过模拟器验证，尚未进行真机安装验证。在线阅读请自行导入书源。\n",
+      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.19/legado-ios-v0.1.19-build34-unsigned.ipa",
+      "size": 30192620,
       "appPermissions": {
         "entitlements": [],
         "privacy": {

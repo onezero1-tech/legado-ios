@@ -5,6 +5,16 @@ import LegadoCore
 
 @MainActor
 struct ReadingActivityRegressionTests {
+    @Test func removingPageBookmarksPersistsOnlyTheSelectedIDs() async throws {
+        let bookmarks = (1...3).map { Bookmark(time: Int64($0), bookName: "测试书") }
+        let repository = InMemoryReadingActivityRepository(bookmarks: bookmarks)
+        let model = ReadingActivityModel(repository: repository, deviceID: "test")
+        await model.load()
+        await model.removeBookmarks([bookmarks[0], bookmarks[2]])
+        #expect(model.bookmarks == [bookmarks[1]])
+        #expect(await repository.loadBookmarks() == [bookmarks[1]])
+    }
+
     @Test func overlappingBookmarkAddsKeepBothEntriesOnDisk() async throws {
         let repository = PausedActivityRepository(pauseBookmarks: true)
         let model = ReadingActivityModel(repository: repository, deviceID: "test")
@@ -74,6 +84,23 @@ struct ReadingActivityRegressionTests {
         #expect(model.readRecords.first?.readTime == 20_000)
         await model.checkpoint(book, now: start.addingTimeInterval(30))
         #expect(await repository.loadReadRecords().first?.readTime == 30_000)
+    }
+
+    @Test func endingAndResumingReadingSavesOnlyActiveTimeIncludingTheLastPage() async {
+        let repository = InMemoryReadingActivityRepository()
+        let model = ReadingActivityModel(repository: repository, deviceID: "test")
+        let book = Book(bookUrl: "https://book.test", name: "测试书")
+        let start = Date(timeIntervalSince1970: 1_000)
+
+        model.beginReading(book, now: start)
+        await model.checkpoint(book, now: start.addingTimeInterval(10))
+        await model.endReading(book, now: start.addingTimeInterval(15))
+        await model.endReading(book, now: start.addingTimeInterval(20))
+        #expect(await repository.loadReadRecords().first?.readTime == 15_000)
+
+        model.beginReading(book, now: start.addingTimeInterval(60))
+        await model.endReading(book, now: start.addingTimeInterval(67))
+        #expect(await repository.loadReadRecords().first?.readTime == 22_000)
     }
 }
 

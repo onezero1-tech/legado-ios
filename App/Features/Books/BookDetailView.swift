@@ -3,11 +3,17 @@ import SwiftUI
 struct BookDetailView: View {
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var sourceLibrary: SourceLibraryModel
+    @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var model: BookDetailViewModel
     @State private var showsSourceSwitch = false
+    @State private var showsPixivLogin = false
+    @State private var showsSourceLogin = false
     @State private var showsRemoveConfirmation = false
     @State private var showsTableOfContents = false
+    @State private var warmedReader: ReaderViewModel?
+    @State private var openedReader: ReaderViewModel?
+    @State private var opening: Task<Void, Never>?
 
     init(searchBook: SearchBook, source: BookSource) {
         _model = StateObject(wrappedValue: BookDetailViewModel(searchBook: searchBook, source: source))
@@ -26,7 +32,7 @@ struct BookDetailView: View {
             VStack(alignment: .leading, spacing: 24) {
                 hero
                 Divider()
-                if let intro = MetadataTextSanitizer().clean(model.book.intro), !intro.isEmpty {
+                if let intro = model.cleanedIntro, !intro.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("简介").font(.headline)
                         Text(intro).font(.subheadline).foregroundStyle(.secondary).lineSpacing(5)
@@ -48,32 +54,21 @@ struct BookDetailView: View {
                     Button("换源", systemImage: "arrow.triangle.2.circlepath") { showsSourceSwitch = true }
                         .disabled(sourceLibrary.sources.filter(\.enabled).count < 2)
                     Button("允许更新", systemImage: model.book.canUpdate ? "checkmark" : "circle") {
-                        model.toggleCanUpdate()
-                        Task { await saveCurrentBook() }
-                    }
-                    Button("刷新", systemImage: "arrow.clockwise") {
                         Task {
-                            let requestedBook = model.book
-                            let oldURL = model.book.bookUrl
-                            let wasInLibrary = library.contains(model.book)
-                            await model.refresh(sources: sourceLibrary.sources, persistDirectory: false, commitSourceSwitch: { report in
-                                guard wasInLibrary else { return true }
-                                return await library.commitSourceSwitch(oldBookURL: oldURL, report: report)
-                            }, commitPreparedUpdate: { report in
-                                guard wasInLibrary else { return true }
-                                return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
-                            })
-                            if wasInLibrary, oldURL == model.book.bookUrl, model.state == .ready {
-                                await saveLoadedDirectory()
+                            await library.toggleCanUpdate(for: model.book)
+                            if let stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
+                                model.restoreUserSettings(from: stored)
                             }
                         }
                     }
-                    if model.source.loginUrl?.isEmpty == false {
-                        NavigationLink {
-                            SourceLoginView(source: model.source)
-                        } label: {
-                            Label("登录", systemImage: "person.badge.key")
-                        }
+                    .disabled(!library.contains(model.book))
+                    Button("刷新", systemImage: "arrow.clockwise") {
+                        Task { await model.load(in: library, sources: sourceLibrary.sources, forceRefresh: true) }
+                    }
+                    if PixivDiscoveryWebsite(source: model.source) != nil {
+                        Button("登录 Pixiv", systemImage: "key.fill") { showsPixivLogin = true }
+                    } else if model.source.offersLogin {
+                        Button("登录", systemImage: "key.fill") { showsSourceLogin = true }
                     }
                     ReadingShareLink(item: model.book.bookUrl) {
                         Label("分享", systemImage: "square.and.arrow.up")
@@ -92,34 +87,32 @@ struct BookDetailView: View {
                 }
             }
         }
-        .task {
-            model.restoreSourceAfterReading(from: library.books, sources: sourceLibrary.sources)
-            let oldURL = model.book.bookUrl
-            let shouldPersistUpdate = library.contains(model.book)
-            if let stored = library.books.first(where: { $0.bookUrl == oldURL }) {
-                model.restoreLibraryBook(from: stored, sources: sourceLibrary.sources)
-            }
-            let requestedBook = model.book
-            await model.load(sources: sourceLibrary.sources, persistDirectory: false, runPreUpdateScript: shouldPersistUpdate, commitSourceSwitch: { report in
-                guard shouldPersistUpdate else { return true }
-                return await library.commitSourceSwitch(oldBookURL: oldURL, report: report)
-            }, commitPreparedUpdate: { report in
-                guard shouldPersistUpdate else { return true }
-                return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
-            })
-            if shouldPersistUpdate {
-                if let stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
-                    model.restoreUserSettings(from: stored)
-                    model.restoreReadingProgress(from: stored)
-                }
-                if oldURL == model.book.bookUrl, model.state == .ready {
-                    await saveLoadedDirectory()
-                }
-            }
+        .task { await model.load(in: library, sources: sourceLibrary.sources) }
+        .onAppear {
+            if model.state != .idle { refreshAfterReading() }
+        }
+        .onChange(of: openedReader != nil) { isOpen in
+            if !isOpen { refreshAfterReading() }
+        }
+        .task(id: model.chapters.isEmpty ? nil : model.book) {
+            warmedReader = nil
+            guard !model.chapters.isEmpty, !ProcessInfo.processInfo.arguments.contains("-uiDemo") else { return }
+            let reader = await ReaderViewModel.cachedOpening(book: model.book, chapters: model.chapters, source: model.source,
+                                                             rules: replaceRules.rules, speculative: true)
+            if !Task.isCancelled, reader.hasLoadedCurrentChapter { warmedReader = reader }
+        }
+        .onDisappear { opening?.cancel(); warmedReader = nil }
+        .readingNavigationDestination(isPresented: Binding(
+            get: { openedReader != nil }, set: { if !$0 { openedReader = nil } }
+        )) {
+            if let openedReader { ReaderView(prepared: openedReader, onFinish: readerDidFinish) }
+        }
+        .readingNavigationDestination(isPresented: $showsSourceLogin) {
+            SourceLoginView(source: model.source)
         }
         .sheet(isPresented: $showsSourceSwitch) {
             ReadingNavigationStack {
-                SourceSwitchView(book: model.book, sources: sourceLibrary.sources) { report, source in
+                SourceSwitchView(book: model.book, sources: sourceLibrary.sources, suggestion: model.suggestedSource) { report, source in
                     let oldURL = model.book.bookUrl
                     if library.contains(model.book) {
                         guard await library.commitSourceSwitch(oldBookURL: oldURL, report: report) else { return false }
@@ -129,8 +122,13 @@ struct BookDetailView: View {
                 }
             }
         }
-        .sheet(isPresented: $showsTableOfContents) {
-            BookTableOfContentsView(book: model.book, chapters: model.chapters, source: model.source)
+        .fullScreenCover(isPresented: $showsTableOfContents, onDismiss: refreshAfterReading) {
+            BookTableOfContentsView(book: model.book, chapters: model.chapters, source: model.source, readerDidFinish: readerDidFinish)
+        }
+        .sheet(isPresented: $showsPixivLogin) {
+            if let site = PixivDiscoveryWebsite(source: model.source) {
+                ReadingWebBrowser(url: site.login(), close: { showsPixivLogin = false }).ignoresSafeArea()
+            }
         }
         .confirmationDialog("从书架移除《\(model.book.name)》？", isPresented: $showsRemoveConfirmation) {
             Button("移出书架", role: .destructive) {
@@ -166,7 +164,7 @@ struct BookDetailView: View {
                 BookCoverArtwork(
                     title: model.book.name,
                     author: model.book.author,
-                    remoteURL: model.book.coverUrl,
+                    remoteURL: model.book.coverUrl, source: model.source, bookURL: model.book.bookUrl,
                     width: 88,
                     height: 126
                 )
@@ -200,12 +198,15 @@ struct BookDetailView: View {
 
     @ViewBuilder
     private var readingActions: some View {
-        NavigationLink {
-            readingDestination
-        } label: {
-            Text(model.book.durChapterIndex > 0 || model.book.durChapterPos > 0 ? "继续阅读" : "开始阅读")
-                .font(.body.weight(.medium))
-                .frame(maxWidth: .infinity, minHeight: 28)
+        Group {
+            if ProcessInfo.processInfo.arguments.contains("-uiDemo") {
+                NavigationLink {
+                    ReaderView(demoBook: model.book, chapters: model.chapters, initialIndex: model.book.durChapterIndex,
+                               content: DemoContent.readerText, onFinish: readerDidFinish)
+                } label: { readingLabel }
+            } else {
+                Button(action: openReader) { readingLabel }
+            }
         }
         .readingProminentButtonStyle()
         .disabled(model.chapters.isEmpty)
@@ -226,27 +227,39 @@ struct BookDetailView: View {
         .readingSecondaryButtonStyle()
     }
 
-    @ViewBuilder
-    private var readingDestination: some View {
-        let index = min(max(model.book.durChapterIndex, 0), max(model.chapters.count - 1, 0))
-        if ProcessInfo.processInfo.arguments.contains("-uiDemo") {
-            ReaderView(demoBook: model.book, chapters: model.chapters, initialIndex: index, content: DemoContent.readerText)
-        } else {
-            ReaderView(book: model.book, chapters: model.chapters, initialIndex: index, source: model.source)
+    private var readingLabel: some View {
+        Text(model.book.durChapterIndex > 0 || model.book.durChapterPos > 0 ? "继续阅读" : "开始阅读")
+            .font(.body.weight(.medium))
+            .frame(maxWidth: .infinity, minHeight: 28)
+    }
+
+    private func openReader() {
+        opening?.cancel()
+        opening = Task {
+            let reader = await ReaderViewModel.cachedOpening(book: model.book, chapters: model.chapters, source: model.source,
+                                                             rules: replaceRules.rules, reusing: warmedReader)
+            guard !Task.isCancelled else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = reader.hasLoadedCurrentChapter
+            withTransaction(transaction) { openedReader = reader }
         }
     }
 
     private func saveCurrentBook() async {
-        await library.addOrUpdate(model.book)
+        await library.addOrUpdate(model.book, chapters: model.chapters)
         if let stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
             model.restoreReadingProgress(from: stored)
         }
     }
 
-    private func saveLoadedDirectory() async {
-        let report = BookSourceSwitchReport(book: model.book, chapters: model.chapters, exactChapterMatch: true)
-        if !(await library.commitSourceSwitch(oldBookURL: model.book.bookUrl, report: report)) {
-            model.reportDirectorySaveFailure(library.errorMessage)
+    private func refreshAfterReading() {
+        Task { await model.load(in: library, sources: sourceLibrary.sources) }
+    }
+
+    private var readerDidFinish: @MainActor (ReaderViewModel) -> Void {
+        let original = model.book
+        return { [model, library] reader in
+            model.readerDidFinish(reader, openedFrom: original, in: library)
         }
     }
 
@@ -263,6 +276,11 @@ struct BookDetailView: View {
             } else if model.state == .findingSource {
                 HStack { Spacer(); ProgressView("当前源不可用，正在自动寻找可用源…"); Spacer() }
                     .padding(.vertical, 28)
+            } else if let suggestion = model.suggestedSource {
+                Text("当前目录不可用，已在「\(suggestion.source.bookSourceName)」找到可读章节。")
+                    .foregroundStyle(.secondary)
+                Button("预览并换源") { showsSourceSwitch = true }
+                    .padding(.vertical, 12)
             } else if model.state == .failed {
                 ReadingUnavailableView(
                     "没有找到可用目录",
@@ -282,7 +300,8 @@ struct BookDetailView: View {
                                 book: model.book,
                                 chapters: model.chapters,
                                 initialIndex: chapter.index,
-                                source: model.source
+                                source: model.source,
+                                onFinish: readerDidFinish
                             )
                         } label: {
                             HStack(spacing: 12) {
@@ -321,9 +340,11 @@ private struct BookTableOfContentsView: View {
     let book: Book
     let chapters: [BookChapter]
     let source: BookSource
+    let readerDidFinish: @MainActor (ReaderViewModel) -> Void
     @State private var searchText = ""
     @State private var descending = false
     @State private var cachedURLs: Set<String> = []
+    @State private var selectedChapter: BookChapter?
 
     private var displayedChapters: [BookChapter] {
         let filtered = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -333,27 +354,32 @@ private struct BookTableOfContentsView: View {
     }
 
     var body: some View {
+        let configuration = source.chapterConfiguration
         ReadingNavigationStack {
             List(displayedChapters) { chapter in
                 if chapter.isVolume {
                     Text(chapter.title).font(.headline).foregroundStyle(ReadingTheme.accent)
                 } else {
-                    NavigationLink {
-                        ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
-                    } label: {
+                    Button { selectedChapter = chapter } label: {
                         HStack(spacing: 12) {
                             Text("\(chapter.index + 1)")
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                            Text(chapter.title)
-                                .foregroundStyle(chapter.index == book.durChapterIndex || cachedURLs.contains(chapter.url) ? Color.primary : Color.secondary)
-                                .lineLimit(2)
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 36, alignment: .trailing)
+                            Text(chapter.title).lineLimit(2)
+                                .foregroundStyle(chapter.index == book.durChapterIndex ? ReadingTheme.accent : (cachedURLs.contains(chapter.url) ? Color.primary : Color.secondary))
+                            if chapter.isVip { Image(systemName: "lock.fill").font(.caption).foregroundStyle(.orange) }
                             Spacer()
-                            if chapter.index == book.durChapterIndex {
-                                Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
-                            }
-                            if chapter.isVip { Image(systemName: "lock.fill").foregroundStyle(.orange) }
+                            ChapterAvailabilityIcon(bookURL: book.bookUrl, chapterURL: chapter.url, sourceID: source.id, configuration: configuration)
                         }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                }
+            }
+            .readingNavigationDestination(isPresented: Binding(
+                get: { selectedChapter != nil }, set: { if !$0 { selectedChapter = nil } }
+            )) {
+                if let chapter = selectedChapter {
+                    ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source, onFinish: readerDidFinish)
                 }
             }
             .searchable(text: $searchText, prompt: "搜索目录")

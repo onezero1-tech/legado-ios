@@ -27,43 +27,7 @@ import Testing
         value.books = [.init(bookUrl: "https://source.example/book", name: "合成测试书", author: "测试作者", origin: value.sources[0].id)]
         value.chapters = [value.books[0].id: [.init(url: "https://source.example/ch1", title: "第一章", bookUrl: value.books[0].id, index: 0)]]
         value.bookmarks = [.init(time: 123, bookName: value.books[0].name)]
-        value.preferences = ["textSize": .number(22), "themeMode": .string("2")]
         return value
-    }
-
-    @Test func completeArchiveRestoresFilesMetadataAndPortableLocalBookPaths() async throws {
-        let original = try Fixture(); let target = try Fixture()
-        defer { original.cleanup(); target.cleanup() }
-        var value = snapshot()
-        let localFile = original.directory.appendingPathComponent("LocalBooks/本地测试.txt")
-        try FileManager.default.createDirectory(at: localFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let text = String(repeating: "仅用于备份测试的合成正文。", count: 100_000)
-        try Data(text.utf8).write(to: localFile)
-        value.books.append(Book(bookUrl: localFile.absoluteString, name: "本地测试"))
-        let empty = try await original.service.snapshot()
-        try await original.service.apply(value, expected: empty)
-        let chapter = value.chapters[value.books[0].id]![0]
-        let cache = ChapterContentCache(directory: original.directory.appendingPathComponent("cache"))
-        try await cache.save(.init(bookURL: value.books[0].id, chapterURL: chapter.url, title: chapter.title, content: "缓存测试正文", sourceID: value.sources[0].id))
-        let exported = try await original.service.export(includeLocalBooks: true, includeCachedChapters: true)
-        defer { try? FileManager.default.removeItem(at: exported) }
-        let prepared = try await target.service.prepare(exported)
-        defer { try? FileManager.default.removeItem(at: prepared.directory) }
-        #expect(prepared.manifest.attachments.count == 2)
-        try await target.service.restore(prepared)
-        let restored = try await target.service.snapshot()
-        #expect(restored.sources == value.sources)
-        #expect(restored.bookmarks == value.bookmarks)
-        #expect(restored.preferences["textSize"] == .number(22))
-        let local = try #require(restored.books.first { $0.origin == "local" })
-        let restoredURL = try #require(URL(string: local.id))
-        #expect(restoredURL.path.hasPrefix(target.directory.path))
-        #expect(try String(contentsOf: restoredURL, encoding: .utf8) == text)
-        let targetCache = ChapterContentCache(directory: target.directory.appendingPathComponent("cache"))
-        #expect(try await targetCache.load(bookURL: value.books[0].id, chapterURL: chapter.url)?.content == "缓存测试正文")
-        try await target.service.restore(prepared)
-        #expect(try await target.database.loadBooks().count == 2)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: target.directory.appendingPathComponent("LocalBooks").path).count == 1)
     }
 
     @Test func localEPUBArchivePreservesBytesAndRetargetsChapterURLs() async throws {
@@ -79,7 +43,7 @@ import Testing
         value.chapters[file.absoluteString] = [.init(url: file.absoluteString + "#chapter-1",
             title: "第一章", bookUrl: file.absoluteString, index: 0)]
         try await original.service.apply(value, expected: original.service.snapshot())
-        let url = try await original.service.export(includeLocalBooks: true, includeCachedChapters: false)
+        let url = try await original.service.export(includeLocalBooks: true)
         defer { try? FileManager.default.removeItem(at: url) }
         let prepared = try await target.service.prepare(url)
         defer { try? FileManager.default.removeItem(at: prepared.directory) }
@@ -97,7 +61,7 @@ import Testing
         let fixture = try Fixture(); defer { fixture.cleanup() }
         var value = snapshot(); value.books.append(.init(bookUrl: "file:///not-in-backup.txt", name: "本地书"))
         try await fixture.service.apply(value, expected: fixture.service.snapshot())
-        let url = try await fixture.service.export(includeLocalBooks: false, includeCachedChapters: false)
+        let url = try await fixture.service.export(includeLocalBooks: false)
         defer { try? FileManager.default.removeItem(at: url) }
         let prepared = try await fixture.service.prepare(url)
         defer { try? FileManager.default.removeItem(at: prepared.directory) }
@@ -204,7 +168,7 @@ import Testing
                   dailyReadTimes: ["2026-10-28": 30_000])
         ]
         try await original.service.apply(value, expected: original.service.snapshot())
-        let url = try await original.service.export(includeLocalBooks: false, includeCachedChapters: false)
+        let url = try await original.service.export(includeLocalBooks: false)
         defer { try? FileManager.default.removeItem(at: url) }
         let prepared = try await target.service.prepare(url)
         defer { try? FileManager.default.removeItem(at: prepared.directory) }
@@ -240,7 +204,7 @@ import Testing
         current.searchKeywords = [.init(word: "统计测试", usage: 5, lastUseTime: 200), .init(word: "本机搜索", lastUseTime: 300)]
         current.rssReadRecords[0].readTime = 200; current.rssReadRecords[0].durPos = 20
         try await target.service.apply(current, expected: target.service.snapshot())
-        let archive = try await original.service.export(includeLocalBooks: false, includeCachedChapters: false)
+        let archive = try await original.service.export(includeLocalBooks: false)
         defer { try? FileManager.default.removeItem(at: archive) }
         let prepared = try await target.service.prepare(archive)
         defer { try? FileManager.default.removeItem(at: prepared.directory) }
@@ -258,7 +222,6 @@ import Testing
         var value = snapshot()
         value.searchKeywords = [.init(word: "历史关键词", usage: 7, lastUseTime: 500)]
         value.rssReadRecords = [.init(record: "https://example.test/history", title: "已读文章", readTime: 500, durPos: 42)]
-        #expect(try LibrarySnapshot(syncEntries: value.syncEntries()) == value.cloudEligible)
         try await fixture.service.apply(value, expected: fixture.service.snapshot())
         #expect(try await fixture.database.loadSearchKeywords(order: .lastUseTime) == value.searchKeywords)
         #expect(try await fixture.database.loadRssReadRecords() == value.rssReadRecords)
@@ -362,7 +325,7 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.deletingLastPathComponent().appendingPathComponent("outside.txt").path))
     }
 
-    @Test func failedDatabaseImportRollsBackBooksPreferencesAndRules() async throws {
+    @Test func failedDatabaseImportRollsBackTheShelf() async throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let before = try await fixture.service.snapshot()
         var handle: OpaquePointer?
@@ -389,57 +352,12 @@ import Testing
         older.books[0].bookUrl = "https://other.example/book"
         #expect(local.merging(older).books.count == 1)
         #expect(local.merging(older).books[0].id == local.books[0].id)
+        var tied = local
+        tied.books[0].durChapterIndex = 1
+        #expect(local.merging(tied).books[0].durChapterIndex == 8)
         let oldDirectory = local.chapters
         older = snapshot(); older.chapters[older.books[0].id] = []
         #expect(local.merging(older).chapters == oldDirectory)
-    }
-
-    @Test func interruptedImportRollsBackExternalFilesWhenDatabaseDidNotCommit() async throws {
-        let fixture = try Fixture(); defer { fixture.cleanup() }
-        let journal = LibraryImportJournal(id: "interrupted", oldPreferences: ["textSize": .number(20)],
-            newPreferences: ["textSize": .number(30)], oldRules: [], newRules: [.init(id: 1, name: "测试", pattern: "x")])
-        try LibrarySnapshot.encode(journal).write(to: fixture.directory.appendingPathComponent("library-import-journal.json"))
-        try LibrarySnapshot.encode(journal.newRules).write(to: fixture.directory.appendingPathComponent("replace-rules.json"))
-        UserDefaults(suiteName: fixture.suite)!.set(30, forKey: "textSize")
-        try await fixture.service.recoverInterruptedImport()
-        let recovered = try await fixture.service.snapshot()
-        #expect(recovered.preferences["textSize"] == .number(20)); #expect(recovered.replaceRules.isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("library-import-journal.json").path))
-    }
-
-    @Test func interruptedImportFinishesExternalFilesAfterDatabaseCommit() async throws {
-        let fixture = try Fixture(); defer { fixture.cleanup() }
-        let old = try await fixture.service.snapshot()
-        let journal = LibraryImportJournal(id: "committed", oldPreferences: [:], newPreferences: ["textSize": .number(26)],
-            oldRules: [], newRules: [.init(id: 2, name: "测试", pattern: "x")])
-        try LibrarySnapshot.encode(journal).write(to: fixture.directory.appendingPathComponent("library-import-journal.json"))
-        try await fixture.database.applyLibrarySnapshot(snapshot(), expected: old, transactionID: journal.id)
-        try await fixture.service.recoverInterruptedImport()
-        let recovered = try await fixture.service.snapshot()
-        #expect(recovered.books.count == 1); #expect(recovered.preferences["textSize"] == .number(26))
-        #expect(recovered.replaceRules == journal.newRules)
-    }
-
-    @Test func journalCleanupFailureCannotRemoveAlreadyCommittedBookFiles() async throws {
-        let original = try Fixture(); let target = try Fixture()
-        defer { original.cleanup(); target.cleanup() }
-        let source = original.directory.appendingPathComponent("LocalBooks/本地测试.txt")
-        try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("合成正文".utf8).write(to: source)
-        var value = snapshot(); value.books.append(.init(bookUrl: source.absoluteString, name: "本地测试"))
-        try await original.service.apply(value, expected: original.service.snapshot())
-        let archive = try await original.service.export(includeLocalBooks: true, includeCachedChapters: false)
-        defer { try? FileManager.default.removeItem(at: archive) }
-        let prepared = try await target.service.prepare(archive)
-        defer { try? FileManager.default.removeItem(at: prepared.directory) }
-        let cannotClean = LibraryBackupService(database: target.database, support: target.directory,
-            cache: target.directory.appendingPathComponent("cache"), defaultsSuite: target.suite,
-            removeJournal: { _ in throw CocoaError(.fileWriteNoPermission) })
-        try await cannotClean.restore(prepared)
-        let book = try #require(try await target.database.loadBooks().first { $0.origin == "local" })
-        #expect(FileManager.default.fileExists(atPath: try #require(URL(string: book.id)).path))
-        try await target.service.recoverInterruptedImport()
-        #expect(try await target.service.snapshot().books.count == 2)
     }
 
     @Test func invalidPreferencesAreRejectedBeforeAnyMutation() throws {
@@ -467,7 +385,7 @@ import Testing
     }
 
     @Test func firstBindUsesCloudSettingsAndRetainsNewerLocalProgress() throws {
-        var remote = snapshot(); remote.books[0].durChapterTime = 100
+        var remote = snapshot(); remote.preferences["textSize"] = .number(22); remote.books[0].durChapterTime = 100
         let document = try LibrarySyncDocument.reconcile(local: remote, baseline: .init(), remote: .init(), device: "A", now: 1)
         var local = snapshot(); local.preferences["textSize"] = .number(18)
         local.books[0].durChapterIndex = 9; local.books[0].durChapterTime = 200
@@ -596,7 +514,7 @@ extension LibraryBackupTests {
         var local = LibrarySnapshot()
         local.books = [Book(bookUrl: url.absoluteString, name: "测试 TXT", origin: "local")]
         try await fixture.service.apply(local, expected: fixture.service.snapshot())
-        let archive = try await fixture.service.export(includeLocalBooks: true, includeCachedChapters: false)
+        let archive = try await fixture.service.export(includeLocalBooks: true)
         defer { try? FileManager.default.removeItem(at: archive) }
         try FileManager.default.removeItem(at: url)
         let prepared = try await fixture.service.prepare(archive)
@@ -608,7 +526,7 @@ extension LibraryBackupTests {
         #expect(try Data(contentsOf: restoredURL) == Data("测试正文".utf8))
     }
 
-    @Test func reviewSubmissionConcurrentChapterRefreshSurvivesImport() async throws {
+    @Test func concurrentChapterRefreshSurvivesImport() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         try await fixture.service.apply(snapshot(), expected: fixture.service.snapshot())
@@ -645,7 +563,7 @@ extension LibraryBackupTests {
         local.books[0].readConfig?.epubLocation = fileExtension == "epub" ? "local-location" : nil
         local.chapters = [missing: [.init(url: missing + "#one", title: "第一章", bookUrl: missing, index: 0)]]
         try await target.service.apply(local, expected: target.service.snapshot())
-        let archive = try await original.service.export(includeLocalBooks: true, includeCachedChapters: false)
+        let archive = try await original.service.export(includeLocalBooks: true)
         defer { try? FileManager.default.removeItem(at: archive) }
         let prepared = try await target.service.prepare(archive)
         defer { try? FileManager.default.removeItem(at: prepared.directory) }
@@ -679,17 +597,120 @@ extension LibraryBackupTests {
         #expect(try await fixture.service.snapshot() == before)
     }
 
-    @Test func metadataOnlySyncLeavesConcurrentChapterRefreshUntouched() async throws {
+
+    @Test func portableRulesComeFromTheCurrentDatabaseAndSurviveRepeatedRestore() async throws {
+        let original = try Fixture()
+        let target = try Fixture()
+        defer { original.cleanup(); target.cleanup() }
+        let rule = ReplaceRule(id: 42, name: "修改后的规则", pattern: "新")
+        let obsolete = ReplaceRule(id: 42, name: "旧规则", pattern: "旧")
+        try JSONEncoder().encode([obsolete]).write(to: original.directory.appendingPathComponent("replace-rules.json"))
+        try await original.database.storeRules([rule])
+        let file = try await original.service.export(includeLocalBooks: true)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let backup = try await target.service.prepare(file)
+        #expect(backup.manifest.snapshot.replaceRules == [rule])
+        try await target.service.restore(backup)
+        try await target.service.restore(backup)
+        let reopened = try LegadoDatabase(url: target.directory.appendingPathComponent("library.sqlite3"))
+        #expect(try await reopened.storedRules(legacyURL: target.directory.appendingPathComponent("replace-rules.json")) == [rule])
+    }
+
+    @Test func restoresGroupMembershipWhenDevicesReuseTheSameGroupBit() async throws {
+        let original = try Fixture()
+        let target = try Fixture()
+        defer { original.cleanup(); target.cleanup() }
+        try await target.database.replaceBookGroups([.init(groupId: 1, groupName: "本机分组")])
+        var incoming = snapshot()
+        incoming.groups = [.init(groupId: 1, groupName: "科幻")]
+        incoming.books[0].group = 1
+        try await original.service.apply(incoming, expected: original.service.snapshot())
+        let file = try await original.service.export(includeLocalBooks: false)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let backup = try await target.service.prepare(file)
+        try await target.service.restore(backup)
+        try await target.service.restore(backup)
+        let result = try await target.service.snapshot()
+        #expect(result.groups.count == 2)
+        #expect(result.groups.first { $0.id == 1 }?.groupName == "本机分组")
+        #expect(result.books.first?.group == result.groups.first { $0.groupName == "科幻" }?.id)
+    }
+
+    @Test func restoringNewerProgressUpdatesTotalChapterNumAndLatestTitle() throws {
+        var local = snapshot()
+        local.books[0].durChapterIndex = 0
+        local.books[0].durChapterTime = 100
+        local.books[0].totalChapterNum = 1
+        local.books[0].latestChapterTitle = "第一章"
+
+        var backup = local
+        backup.chapters[backup.books[0].id] = [
+            .init(url: "https://source.example/ch1", title: "第一章", bookUrl: backup.books[0].id, index: 0),
+            .init(url: "https://source.example/ch2", title: "第二章", bookUrl: backup.books[0].id, index: 1),
+            .init(url: "https://source.example/ch3", title: "第三章", bookUrl: backup.books[0].id, index: 2)
+        ]
+        backup.books[0].durChapterIndex = 2
+        backup.books[0].durChapterTitle = "第三章"
+        backup.books[0].durChapterTime = 300
+        backup.books[0].totalChapterNum = 3
+        backup.books[0].latestChapterTitle = "第三章"
+        backup.books[0].latestChapterTime = 300
+
+        let merged = local.merging(backup)
+        let book = try #require(merged.books.first)
+        #expect(book.durChapterIndex == 2)
+        #expect(book.totalChapterNum == 3)
+        #expect(book.latestChapterTitle == "第三章")
+        #expect(merged.chapters[book.id]?.count == 3)
+    }
+
+    @Test func restoringOlderArchivePreservesLocalRSSBookmarksAndConfigRules() throws {
+        var local = snapshot()
+        local.bookmarks = [.init(time: 123, bookName: local.books[0].name)]
+        local.bookmarks[0].content = "本机修改的笔记"
+        local.rssSources = [.init(sourceUrl: "https://rss.example", sourceName: "本机RSS")]
+        local.txtRules = [.init(id: 1, name: "本机目录规则", rule: "^第.+章")]
+        local.tts = [.init(id: 1, name: "本机朗读")]
+        local.subscriptions = [.init(id: 1, name: "本机订阅", url: "https://sub.example")]
+        local.keyboardAssists = [.init(type: 0, key: "k", value: "本机")]
+
+        var older = snapshot()
+        older.bookmarks = [.init(time: 123, bookName: older.books[0].name), .init(time: 456, bookName: older.books[0].name)]
+        older.bookmarks[0].content = "旧备份笔记"
+        older.rssSources = [.init(sourceUrl: "https://rss.example", sourceName: "旧备份RSS"), .init(sourceUrl: "https://rss2.example", sourceName: "新增RSS")]
+        older.txtRules = [.init(id: 1, name: "旧目录规则", rule: "^old")]
+        older.tts = [.init(id: 1, name: "旧朗读")]
+        older.subscriptions = [.init(id: 1, name: "旧订阅", url: "https://old.example")]
+        older.keyboardAssists = [.init(type: 0, key: "k", value: "旧值")]
+
+        let merged = local.merging(older)
+        #expect(merged.bookmarks.count == 2)
+        #expect(merged.bookmarks.first { $0.id == 123 }?.content == "本机修改的笔记")
+        #expect(merged.rssSources.count == 2)
+        #expect(merged.rssSources.first { $0.id == "https://rss.example" }?.sourceName == "本机RSS")
+        #expect(merged.txtRules.first { $0.id == 1 }?.name == "本机目录规则")
+        #expect(merged.tts.first { $0.id == 1 }?.name == "本机朗读")
+        #expect(merged.subscriptions.first { $0.id == 1 }?.name == "本机订阅")
+        #expect(merged.keyboardAssists.first { $0.key == "k" }?.value == "本机")
+    }
+
+    @Test func exportRecoversStaleLocalContainerPathAndSkipsMissingFiles() async throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
-        try await fixture.service.apply(snapshot(), expected: fixture.service.snapshot())
-        let before = try await fixture.service.snapshot(includeChapters: false)
-        let id = before.books[0].id
-        var directory = try await fixture.database.loadChapters(bookURL: id)
-        directory.append(.init(url: "second", title: "第二章", bookUrl: id, index: 1))
-        try await fixture.database.replaceChapters(directory, bookURL: id)
-        var updated = before; updated.books[0].durChapterPos = 12
-        try await fixture.service.apply(updated, expected: before)
-        #expect(try await fixture.database.loadChapters(bookURL: id).count == 2)
-        #expect(try await fixture.database.loadBooks().first?.durChapterPos == 12)
+        let localDir = fixture.directory.appendingPathComponent("LocalBooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        let actualFile = localDir.appendingPathComponent("recovered.txt")
+        try Data("可恢复正文".utf8).write(to: actualFile)
+
+        var value = snapshot()
+        value.books.append(Book(bookUrl: "file:///var/mobile/Containers/Data/Application/OLD-UUID/Library/Application%20Support/Legado/LocalBooks/recovered.txt", name: "旧容器书", origin: "local"))
+        value.books.append(Book(bookUrl: localDir.appendingPathComponent("gone.txt").absoluteString, name: "已删除书", origin: "local"))
+        try await fixture.service.apply(value, expected: fixture.service.snapshot())
+
+        let result = try await fixture.service.exportDetailed(includeLocalBooks: true)
+        defer { try? FileManager.default.removeItem(at: result.url) }
+        #expect(result.skippedLocalBooks == ["已删除书"])
+        let prepared = try await fixture.service.prepare(result.url)
+        #expect(prepared.manifest.snapshot.books.map(\.name).sorted() == ["合成测试书", "旧容器书"])
+        #expect(prepared.manifest.attachments.map(\.path) == ["local/recovered.txt"])
     }
 }

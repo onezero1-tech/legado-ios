@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 public enum LibraryBackupError: Error, LocalizedError, Equatable {
     case invalid(String), changed, tooLarge, unsupportedVersion
@@ -7,7 +6,7 @@ public enum LibraryBackupError: Error, LocalizedError, Equatable {
         switch self {
         case .invalid(let detail): "备份无效：\(detail)"
         case .changed: "本机数据正在变化，请稍后重试。"
-        case .tooLarge: "备份超过大小限制，请减少包含的正文缓存。"
+        case .tooLarge: "书库记录或附件超过备份大小限制。"
         case .unsupportedVersion: "此备份由更新版本创建，请先更新应用。"
         }
     }
@@ -74,21 +73,31 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
         func unique<T: Hashable>(_ ids: [T]) throws {
             guard Set(ids).count == ids.count else { throw LibraryBackupError.invalid("存在重复记录") }
         }
-        try unique(books.map(\.id)); try unique(books.map { [$0.name, $0.author] })
-        try unique(sources.map(\.id)); try unique(groups.map(\.id)); try unique(bookmarks.map(\.id))
-        try unique(records.map(\.id)); try unique(rssSources.map(\.id)); try unique(rssStars.map(\.id))
-        try unique(searchKeywords.map(\.id)); try unique(rssReadRecords.map(\.id))
-        try unique(txtRules.map(\.id)); try unique(tts.map(\.id)); try unique(subscriptions.map(\.id))
-        try unique(keyboardAssists.map(\.id)); try unique(replaceRules.map(\.id))
+        try unique(books.map(\.id))
+        try unique(books.map { [$0.name, $0.author] })
+        try unique(sources.map(\.id))
+        try unique(groups.map(\.id))
+        try unique(bookmarks.map(\.id))
+        try unique(records.map(\.id))
+        try unique(rssSources.map(\.id))
+        try unique(rssStars.map(\.id))
+        try unique(searchKeywords.map(\.id))
+        try unique(rssReadRecords.map(\.id))
+        try unique(txtRules.map(\.id))
+        try unique(tts.map(\.id))
+        try unique(subscriptions.map(\.id))
+        try unique(keyboardAssists.map(\.id))
+        try unique(replaceRules.map(\.id))
         guard books.allSatisfy({ !$0.bookUrl.isEmpty && !$0.name.isEmpty && (0...500_000).contains($0.durChapterIndex) && (0...100_000_000).contains($0.durChapterPos) }),
               bookmarks.allSatisfy({ (0...500_000).contains($0.chapterIndex) && (0...100_000_000).contains($0.chapterPosition) }),
               searchKeywords.allSatisfy({ !$0.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.usage >= 0 }),
               rssReadRecords.allSatisfy({ !$0.record.isEmpty && (0...100_000_000).contains($0.durPos) }),
-              sources.allSatisfy({ !$0.id.isEmpty }), Set(preferences.keys).isSubset(of: LibraryPreferences.keys) else {
+              sources.allSatisfy({ !$0.id.isEmpty }), groups.allSatisfy({ $0.id <= 0 || $0.id.nonzeroBitCount == 1 }) else {
             throw LibraryBackupError.invalid("书籍、书源或设置字段不正确")
         }
+        let bookIDs = Set(books.map(\.id))
         for (bookURL, values) in chapters {
-            guard books.contains(where: { $0.bookUrl == bookURL }), values.allSatisfy({ $0.bookUrl == bookURL }) else {
+            guard bookIDs.contains(bookURL), values.allSatisfy({ $0.bookUrl == bookURL }) else {
                 throw LibraryBackupError.invalid("目录不属于备份内的书籍")
             }
             try unique(values.map(\.url))
@@ -114,23 +123,45 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
             var result = a
             var indices = Dictionary(uniqueKeysWithValues: a.enumerated().map { ($1.id, $0) })
             for value in b {
-                if let index = indices[value.id] { result[index] = value }
-                else { indices[value.id] = result.count; result.append(value) }
+                if let index = indices[value.id] {
+                    result[index] = value
+                } else {
+                    indices[value.id] = result.count
+                    result.append(value)
+                }
             }
             return result
         }
+        func unionKeepingLocal<T: Identifiable>(_ a: [T], _ b: [T]) -> [T] {
+            let existing = Set(a.map(\.id))
+            return a + b.filter { !existing.contains($0.id) }
+        }
         var result = incoming
+        var positions = Dictionary(uniqueKeysWithValues: books.indices.map { (books[$0].id, $0) })
+        var works = Set(books.map { [$0.name, $0.author] })
         result.books = books
-        for var book in incoming.books {
-            if let index = result.books.firstIndex(where: { $0.id == book.id }) {
-                if result.books[index].durChapterTime > book.durChapterTime { book.copyProgress(from: result.books[index]) }
-                result.books[index] = book
-            } else if !result.books.contains(where: { $0.name == book.name && $0.author == book.author }) {
+        for book in incoming.books {
+            if let index = positions[book.id] {
+                if book.backupProgress >= result.books[index].backupProgress {
+                    result.books[index].copyProgress(from: book)
+                    if book.totalChapterNum > result.books[index].totalChapterNum {
+                        result.books[index].totalChapterNum = book.totalChapterNum
+                    }
+                    if book.latestChapterTime > result.books[index].latestChapterTime
+                        || (result.books[index].latestChapterTitle?.isEmpty != false && book.latestChapterTitle?.isEmpty == false) {
+                        result.books[index].latestChapterTitle = book.latestChapterTitle
+                        result.books[index].latestChapterTime = max(result.books[index].latestChapterTime, book.latestChapterTime)
+                    }
+                }
+                result.books[index].group |= book.group
+            } else if works.insert([book.name, book.author]).inserted {
+                positions[book.id] = result.books.count
                 result.books.append(book)
             }
         }
-        result.sources = union(sources, incoming.sources); result.groups = union(groups, incoming.groups)
-        result.bookmarks = union(bookmarks, incoming.bookmarks)
+        result.sources = unionKeepingLocal(sources, incoming.sources)
+        result.groups = unionKeepingLocal(groups, incoming.groups)
+        result.bookmarks = unionKeepingLocal(bookmarks, incoming.bookmarks)
         let localRecords = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
         result.records = union(records, incoming.records).map { record in
             localRecords[record.id].map { $0.mergingReadTime(record) } ?? record
@@ -140,32 +171,74 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
             guard let local = localKeywords[keyword.id] else { return keyword }
             return .init(word: keyword.word, usage: max(local.usage, keyword.usage), lastUseTime: max(local.lastUseTime, keyword.lastUseTime))
         }
-        result.rssSources = union(rssSources, incoming.rssSources); result.rssStars = union(rssStars, incoming.rssStars)
+        result.rssSources = unionKeepingLocal(rssSources, incoming.rssSources)
+        result.rssStars = unionKeepingLocal(rssStars, incoming.rssStars)
         let localRSS = Dictionary(uniqueKeysWithValues: rssReadRecords.map { ($0.id, $0) })
         result.rssReadRecords = union(rssReadRecords, incoming.rssReadRecords).map { record in
             guard let local = localRSS[record.id], (local.readTime ?? 0) > (record.readTime ?? 0) else { return record }
             return local
         }
-        result.txtRules = union(txtRules, incoming.txtRules); result.tts = union(tts, incoming.tts)
-        result.subscriptions = union(subscriptions, incoming.subscriptions)
-        result.keyboardAssists = union(keyboardAssists, incoming.keyboardAssists)
-        result.replaceRules = union(replaceRules, incoming.replaceRules)
+        result.txtRules = unionKeepingLocal(txtRules, incoming.txtRules)
+        result.tts = unionKeepingLocal(tts, incoming.tts)
+        result.subscriptions = unionKeepingLocal(subscriptions, incoming.subscriptions)
+        result.keyboardAssists = unionKeepingLocal(keyboardAssists, incoming.keyboardAssists)
+        result.replaceRules = unionKeepingLocal(replaceRules, incoming.replaceRules)
         let localBooks = Dictionary(uniqueKeysWithValues: books.map { ($0.id, $0) })
         let incomingBooks = Dictionary(uniqueKeysWithValues: incoming.books.map { ($0.id, $0) })
         result.chapters = chapters.merging(incoming.chapters) { old, _ in old }
-        for book in result.books {
+        for index in result.books.indices {
+            let book = result.books[index]
             let old = chapters[book.id] ?? []
             let new = incoming.chapters[book.id] ?? []
             // Select the directory from the same snapshot as the winning progress, with an empty-directory fallback.
-            if !new.isEmpty && (old.isEmpty || (incomingBooks[book.id]?.durChapterTime ?? 0) >= (localBooks[book.id]?.durChapterTime ?? 0)) {
+            let incomingProgress = incomingBooks[book.id]?.backupProgress ?? (0, 0, 0)
+            let localProgress = localBooks[book.id]?.backupProgress ?? (0, 0, 0)
+            if !new.isEmpty && (old.isEmpty || incomingProgress >= localProgress) {
                 result.chapters[book.id] = new
+                result.books[index].totalChapterNum = new.count
+                if result.books[index].latestChapterTitle?.isEmpty != false, let latest = new.last?.title {
+                    result.books[index].latestChapterTitle = latest
+                }
+            } else if !old.isEmpty {
+                result.books[index].totalChapterNum = max(result.books[index].totalChapterNum, old.count)
             }
         }
-        result.chapters = result.chapters.filter { key, _ in result.books.contains { $0.id == key } }
-        result.preferences = preferences.merging(incoming.preferences) { _, new in new }
+        result.chapters = result.chapters.filter { positions[$0.key] != nil }
+        result.preferences = [:] // Version 1 reserves this field. Device settings stay on the device.
         return result
     }
+}
 
+private extension ReadRecord {
+    func mergingReadTime(_ other: Self) -> Self {
+        var result = self
+        // These are cumulative counters for the same device/book, so adding snapshots would count twice.
+        result.readTime = max(readTime, other.readTime)
+        result.lastRead = max(lastRead, other.lastRead)
+        result.dailyReadTimes = dailyReadTimes.merging(other.dailyReadTimes, uniquingKeysWith: max)
+        return result
+    }
+}
+
+extension Book {
+    fileprivate var backupProgress: (Int64, Int, Int) { (durChapterTime, durChapterIndex, durChapterPos) }
+
+    mutating func copyProgress(from other: Book) {
+        durChapterTitle = other.durChapterTitle
+        durChapterIndex = other.durChapterIndex
+        durChapterPos = other.durChapterPos
+        durChapterTime = other.durChapterTime
+        durVolumeIndex = other.durVolumeIndex
+        chapterInVolumeIndex = other.chapterInVolumeIndex
+        if other.readConfig?.epubLocation != nil, readConfig == nil { readConfig = BookReadConfig() }
+        readConfig?.epubLocation = other.readConfig?.epubLocation
+    }
+}
+
+// MARK: - 同步文档与偏好（保留自 fork 的 WebDAV / iCloud 同步实现）
+
+extension LibrarySnapshot {
+    /// 数据库内数据（不含设置、本地规则与目录），用于乐观并发检查。
     public var databaseOnly: Self {
         var copy = self; copy.preferences = [:]; copy.replaceRules = []; copy.chapters = [:]; return copy
     }
@@ -227,21 +300,6 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
             throw LibraryBackupError.unsupportedVersion
         }
     }
-}
-
-private extension ReadRecord {
-    func mergingReadTime(_ other: Self) -> Self {
-        var result = self
-        // These are cumulative counters for the same device/book, so adding snapshots would count twice.
-        result.readTime = max(readTime, other.readTime)
-        result.lastRead = max(lastRead, other.lastRead)
-        result.dailyReadTimes = dailyReadTimes.merging(other.dailyReadTimes, uniquingKeysWith: max)
-        return result
-    }
-}
-
-extension Book {
-    mutating func copyProgress(from book: Book) { LibraryReadingProgress(book).apply(to: &self) }
 }
 
 private struct LibraryReadingProgress: Codable {

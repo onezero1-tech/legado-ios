@@ -1,7 +1,8 @@
+import CoreImage
 import ImageIO
-import CoreText
 import SwiftUI
 import UIKit
+@preconcurrency import WebKit
 import XCTest
 @testable import Legado
 
@@ -42,43 +43,35 @@ final class ReaderPagingGeometryTests: XCTestCase {
 
     func testTurningPagesKeepsMarginsAndReadingRangesInSync() async throws {
         let text = String(repeating: "完整的文字行不能被页脚遮挡，翻页后也不能只剩半行。English words 与表情🙂。\n", count: 35)
+            + "正文插图<img src='https://media.invalid/illustration.png'>结尾。"
         var ranges: [NSRange] = []
         var currentPage = 1
         var totalPages = 1
-        let reader = ReaderTextView(
-            text: text, title: "第一章 分页边界", previousTitle: nil, previousText: "", isPreviousReady: false,
-            continuationTitle: nil, continuationText: "", isContinuationReady: false, isVolume: false,
-            fontSize: 32, fontPath: "", letterSpacing: 0, lineSpacing: 8, paragraphSpacing: 12,
-            paragraphIndent: "　　", paddingLeft: 18, paddingRight: 18, paddingTop: 16, paddingBottom: 16,
-            headerInset: 0, footerInset: 0, fontWeight: 0, titleMode: 0, titleSize: 4,
-            titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
-            fullJustify: true, pageAnimation: 4, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
-            backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
-            renderRevision: 0, readerPosition: .constant(0), pageRanges: Binding(get: { ranges }, set: { ranges = $0 }),
-            currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
-            totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }), isAutoReading: false,
-            isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
-            onReachedEnd: { _ in }, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
-            onEnteredContinuation: { _ in }, onDeferredRender: {}, onCancelNextLoading: {},
-            onPageChanged: {}, onTapAction: { _ in })
+        let paginated = expectation(description: "The reader published its page ranges")
+        let reader = pagedReader(text: text, title: "第一章 分页边界",
+                                 ranges: Binding(get: { ranges }, set: { updated in
+                                     if ranges.isEmpty, !updated.isEmpty { paginated.fulfill() }
+                                     ranges = updated
+                                 }),
+                                 currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                                 totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }))
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
         let host = UIHostingController(rootView: reader)
         window.rootViewController = host
         window.makeKeyAndVisible()
         host.view.layoutIfNeeded()
         defer { window.isHidden = true }
-        try await Task.sleep(nanoseconds: 100_000_000)
-        func findTextView(_ view: UIView) -> UITextView? {
-            (view as? UITextView) ?? view.subviews.lazy.compactMap(findTextView).first
-        }
+        await fulfillment(of: [paginated], timeout: 5)
         let view = try XCTUnwrap(findTextView(host.view))
         let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
         defer { coordinator.invalidate() }
         let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
         XCTAssertGreaterThan(pages.count, 2)
         XCTAssertEqual(totalPages, pages.count)
+        XCTAssertEqual(reader.speechPageRanges(viewport: view.bounds.size), ranges)
         XCTAssertEqual(ranges.first?.location, 0)
         XCTAssertEqual(ranges.last.map(NSMaxRange), text.utf16.count)
+        guard ranges.count == pages.count else { return XCTFail("Missing page ranges") }
         for index in pages.indices {
             coordinator.updateInteractionMode(on: view, isScrollMode: false)
             coordinator.updateLoadingFooter(in: view, visible: false)
@@ -87,15 +80,9 @@ final class ReaderPagingGeometryTests: XCTestCase {
             XCTAssertLessThanOrEqual(pages.last!.offset, view.contentSize.height - view.bounds.height + view.contentInset.bottom + 0.5)
             XCTAssertEqual(view.contentOffset.y, pages[index].offset, accuracy: 0.5)
             XCTAssertEqual(currentPage, index + 1)
-            let clip = try XCTUnwrap(view.superview)
-            XCTAssertTrue(clip.clipsToBounds)
-            XCTAssertLessThanOrEqual(clip.frame.maxY, view.bounds.height - 16 + 0.5)
-            let glyphs = view.layoutManager.glyphRange(forCharacterRange: pages[index].characterRange, actualCharacterRange: nil)
-            view.layoutManager.enumerateLineFragments(forGlyphRange: glyphs) { rect, used, _, lineGlyphs, _ in
-                XCTAssertEqual(NSIntersectionRange(glyphs, lineGlyphs), lineGlyphs)
-                XCTAssertGreaterThanOrEqual(rect.minY + view.textContainerInset.top - view.contentOffset.y, 16 - 0.5)
-                XCTAssertLessThanOrEqual(used.maxY + view.textContainerInset.top - view.contentOffset.y, clip.bounds.height + 0.5)
-            }
+            let mask = try XCTUnwrap((view.layer.mask as? CAShapeLayer)?.path?.boundingBoxOfPath)
+            XCTAssertEqual(mask.minY - view.contentOffset.y, 16, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(mask.maxY - view.contentOffset.y, view.bounds.height - 16 + 0.5)
             if index + 1 < pages.count {
                 XCTAssertEqual(NSMaxRange(ranges[index]), ranges[index + 1].location)
                 coordinator.turnPage(1)
@@ -107,15 +94,224 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertEqual(currentPage, pages.count - 1)
         XCTAssertEqual(view.contentOffset.y, pages[pages.count - 2].offset, accuracy: 0.5)
     }
-}
 
-private final class ReaderPanFixture: UIPanGestureRecognizer {
-    var fixtureState: UIGestureRecognizer.State = .began
-    var fixtureTranslation = CGPoint.zero
-    var fixtureVelocity = CGPoint.zero
-    override var state: UIGestureRecognizer.State { get { fixtureState } set { fixtureState = newValue } }
-    override func translation(in view: UIView?) -> CGPoint { fixtureTranslation }
-    override func velocity(in view: UIView?) -> CGPoint { fixtureVelocity }
+    func testSinglePageAutoReadWaitsAFullIntervalAfterRestart() {
+        var completions = 0
+        let reader = pagedReader(text: "短章", title: "", onReachedEnd: { _ in completions += 1 })
+        let coordinator = reader.makeCoordinator()
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        view.text = reader.text
+        coordinator.updateAutoRead(isRunning: true, isPaused: false, secondsPerScreen: 1)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.75)
+        XCTAssertEqual(completions, 0)
+        coordinator.updateAutoRead(isRunning: false, isPaused: false, secondsPerScreen: 1)
+        coordinator.updateAutoRead(isRunning: true, isPaused: false, secondsPerScreen: 1)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.75)
+        XCTAssertEqual(completions, 0)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.25)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 1)
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testPagedAutoReadRendersThePaperImageAndDwellsAfterTheLastTurn() throws {
+        var completions = 0
+        var reader = pagedReader(text: String(repeating: "正文\n", count: 9), title: "",
+                                 onReachedEnd: { _ in completions += 1 })
+        reader.paperColor = .blue
+        let swatch = CGRect(x: 0, y: 0, width: 8, height: 8)
+        reader.paperImage = UIGraphicsImageRenderer(bounds: swatch).image { context in
+            UIColor.red.setFill()
+            context.fill(swatch)
+        }
+        let coordinator = reader.makeCoordinator()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
+        let view = UITextView(frame: window.bounds)
+        window.addSubview(view)
+        view.text = reader.text
+        view.font = .systemFont(ofSize: 20)
+        view.backgroundColor = .clear
+        view.layoutIfNeeded()
+        let height = view.bounds.height - view.textContainerInset.top - view.textContainerInset.bottom
+        let pages = ReaderTextPage.layout(in: view, height: height)
+        XCTAssertGreaterThan(pages.count, 1)
+        coordinator.updateAutoRead(isRunning: true, isPaused: false, secondsPerScreen: 1)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.25)
+        XCTAssertEqual(view.contentOffset.y, 0, accuracy: 0.5)
+        let image = try XCTUnwrap(view.subviews.compactMap { ($0 as? UIImageView)?.image?.cgImage }.last)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        CIContext().render(CIImage(cgImage: image), toBitmap: &pixel, rowBytes: 4,
+                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        XCTAssertEqual(pixel, [255, 0, 0, 255])
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.75)
+        for _ in pages.dropFirst(2) { coordinator.advancePagedAutoRead(in: view, elapsed: 1) }
+        XCTAssertEqual(view.contentOffset.y, try XCTUnwrap(pages.last).offset, accuracy: 0.5)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.75)
+        XCTAssertEqual(completions, 0)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.25)
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testRemovingASettlingPageTurnReleasesItImmediately() {
+        let host = UIView()
+        weak var removed: ReaderPageTurnView?
+        autoreleasepool {
+            let turn = ReaderPageTurnView(frame: .zero, style: .cover, direction: 1,
+                                          current: UIImage(), target: UIImage(), paper: .white, touchHeight: 0.5)
+            host.addSubview(turn)
+            removed = turn
+            turn.settle(to: 1, velocity: 0) { XCTFail("Removed turn should have been cancelled") }
+            turn.removeFromSuperview()
+        }
+        XCTAssertNil(removed)
+    }
+
+    func testScrollSpeechRangeUsesWholeChapterWithoutAViewport() {
+        let reader = pagedReader(text: "新章节🙂", title: "标题", animation: 3)
+        XCTAssertEqual(reader.speechPageRanges(viewport: .zero), [NSRange(location: 0, length: reader.text.utf16.count)])
+    }
+
+    func testShortChapterStartsAtHeadingAfterImmediateOrDeferredReplacement() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        defer { window.isHidden = true }
+        for delay in [false, true] {
+            let long = pagedReader(text: String(repeating: "山下的雨已经停了。🌿\n", count: 300), title: "长章")
+            let host = UIHostingController(rootView: long)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.layoutIfNeeded()
+            await Task.yield()
+            let textView = try XCTUnwrap(findTextView(host.view))
+            let coordinator = try XCTUnwrap(textView.delegate as? ReaderTextView.Coordinator)
+            for _ in 0..<4 { coordinator.turnPage(1) }
+            let firstVisible = coordinator.contentCharacter(at: textView.contentOffset, in: textView)
+            host.rootView = pagedReader(text: long.text, title: long.title, lineSpacing: 18)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            await Task.yield()
+            let reflowed = ReaderTextPage.layout(in: textView, height: textView.bounds.height - 32)
+            let visible = try XCTUnwrap(reflowed.last { $0.offset <= textView.contentOffset.y + 0.5 })
+            XCTAssertTrue(NSLocationInRange(firstVisible + long.title.utf16.count + 1, visible.characterRange))
+            let last = try XCTUnwrap(ReaderTextPage.layout(in: textView, height: textView.bounds.height - 32).last)
+            XCTAssertGreaterThan(last.offset, textView.bounds.height)
+            textView.setContentOffset(CGPoint(x: 0, y: last.offset), animated: false)
+            if delay {
+                var loading = long
+                loading.holdsDisplayedPage = true
+                host.rootView = loading
+                host.view.layoutIfNeeded()
+                await Task.yield()
+            }
+            var short = pagedReader(text: String(repeating: "清晨。\n", count: 32), title: "新章")
+            short.chapterGeneration = 1
+            host.rootView = short
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            await Task.yield()
+            XCTAssertTrue(textView.text.hasPrefix("新章"))
+            XCTAssertEqual(textView.contentOffset.y, 0, accuracy: 0.5)
+            coordinator.turnPage(1)
+            XCTAssertGreaterThan(textView.contentOffset.y, 0)
+        }
+    }
+
+    func testCoverTurnKeepsNewChapterHeadingVisibleDuringReflow() async throws {
+        let text = String(repeating: "这是一段用来测试覆盖翻页的正文。\n", count: 100)
+        let first = pagedReader(text: text, title: "第一章 雨夜", animation: 0)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: first)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let last = try XCTUnwrap(pages.last)
+        XCTAssertGreaterThan(last.offset, 0)
+        view.setContentOffset(CGPoint(x: 0, y: last.offset), animated: false)
+
+        var next = pagedReader(text: text, title: "第二章 灯塔", animation: 0)
+        host.rootView = next
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        let headingLoaded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in view.text.hasPrefix(next.title) }, object: nil)
+        await fulfillment(of: [headingLoaded], timeout: 3)
+        // A second layout can arrive in the same run loop as the chapter change.
+        next.fontRevision += 1
+        host.rootView = next
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(view.contentOffset.y, 0, accuracy: 0.5)
+        let glyphs = view.layoutManager.glyphRange(forCharacterRange: NSRange(location: 0, length: next.title.utf16.count),
+                                                   actualCharacterRange: nil)
+        let heading = view.layoutManager.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
+            .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
+        let mask = try XCTUnwrap((view.layer.mask as? CAShapeLayer)?.path?.boundingBoxOfPath)
+        XCTAssertTrue(mask.intersection(view.bounds).contains(heading))
+    }
+
+    func testChangingTypographyAndMarginsOnALaterPageKeepsItsTextVisible() async throws {
+        let text = String(repeating: "翻页以后调整字号、字距和段距，正文的首尾都应该完整。\n", count: 180)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 420, height: 900))
+        let host = UIHostingController(rootView: pagedReader(text: text, title: "第五章"))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        for _ in 0..<6 { coordinator.turnPage(1) }
+        let original = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)[6]
+        XCTAssertEqual(view.contentOffset.y, original.offset, accuracy: 0.5)
+
+        host.rootView = pagedReader(text: text, title: "第五章", fontSize: 24, lineSpacing: 15,
+                                    paragraphSpacing: 23, paddingLeft: 90, paddingRight: 80)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await Task.yield()
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let page = try XCTUnwrap(pages.first { NSLocationInRange(original.characterRange.location, $0.characterRange) })
+        XCTAssertEqual(view.contentOffset.y, page.offset, accuracy: 0.5)
+        let mask = try XCTUnwrap((view.layer.mask as? CAShapeLayer)?.path?.boundingBoxOfPath)
+        XCTAssertEqual(mask.minY, view.textContainerInset.top + page.offset, accuracy: 0.5)
+        XCTAssertEqual(mask.height, page.height, accuracy: 0.5)
+    }
+
+    private func findTextView(_ view: UIView) -> UITextView? {
+        (view as? UITextView) ?? view.subviews.lazy.compactMap(findTextView).first
+    }
+
+    private func pagedReader(text: String, title: String, animation: Int = 4,
+                             fontSize: Double = 32, lineSpacing: Double = 8, paragraphSpacing: Double = 12,
+                             paddingLeft: Double = 18, paddingRight: Double = 18,
+                             ranges: Binding<[NSRange]> = .constant([]),
+                             currentPage: Binding<Int> = .constant(1),
+                             totalPages: Binding<Int> = .constant(1),
+                             onReachedEnd: @escaping (Int) -> Void = { _ in }) -> ReaderTextView {
+        ReaderTextView(
+            text: text, title: title, previousTitle: nil, previousText: "", isPreviousReady: false,
+            continuationTitle: nil, continuationText: "", isContinuationReady: false, isVolume: false,
+            fontSize: fontSize, fontPath: "", letterSpacing: 0, lineSpacing: lineSpacing, paragraphSpacing: paragraphSpacing,
+            paragraphIndent: "　　", paddingLeft: paddingLeft, paddingRight: paddingRight, paddingTop: 16, paddingBottom: 16,
+            headerInset: 0, footerInset: 0, fontWeight: 0, titleMode: 0, titleSize: 4,
+            titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
+            fullJustify: true, pageAnimation: animation, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
+            backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
+            renderRevision: 0, readerPosition: .constant(0), pageRanges: ranges,
+            currentPage: currentPage,
+            totalPages: totalPages, isAutoReading: false,
+            isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
+            onReachedEnd: onReachedEnd, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
+            onEnteredContinuation: { _ in }, onDeferredRender: {}, onCancelNextLoading: {},
+            onPageChanged: {}, onTapAction: { _ in })
+    }
 }
 
 private final class BackgroundPhotoProvider: NSItemProvider, @unchecked Sendable {
@@ -272,134 +468,65 @@ final class ReaderBookmarkPersistenceTests: XCTestCase {
 
 @MainActor
 final class ReaderScrollGeometryTests: XCTestCase {
-    func testDefaultChineseGlyphsUseTheRequestedFontSize() throws {
-        let config = configuration(fontSize: 20)
-        let text = NSAttributedString(string: "天地玄黄", attributes: ReaderTypography(configuration: config).bodyAttributes)
-        let line = CTLineCreateWithAttributedString(text)
-        XCTAssertEqual(CTLineGetTypographicBounds(line, nil, nil, nil), 4 * config.fontSize, accuracy: 0.1,
-                       "Chinese glyphs should retain the requested em size instead of shrinking through font fallback")
-        let paragraph = try XCTUnwrap(text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
-        XCTAssertEqual(paragraph.firstLineHeadIndent, 2 * config.fontSize, accuracy: 0.1,
-                       "The two-character indent should match the actual Chinese glyph size")
+    func testChapterCommentButtonAddsSpaceOnlyAfterTheLastTextBlock() throws {
+        var text = chapter(3)
+        let plain = ReaderScrollChapterLayout(chapter: text, configuration: configuration(), width: 390)
+        text.hasComments = true
+        let withComments = ReaderScrollChapterLayout(chapter: text, configuration: configuration(), width: 390)
+        XCTAssertGreaterThan(plain.blocks.count, 1)
+        XCTAssertEqual(plain.blocks.map(\.glyphRange), withComments.blocks.map(\.glyphRange))
+        XCTAssertEqual(plain.blocks.map(\.top), withComments.blocks.map(\.top))
+        XCTAssertEqual(plain.blocks.dropLast().map(\.height), withComments.blocks.dropLast().map(\.height))
+        XCTAssertFalse(plain.blocks.contains(where: \.endsWithComments))
+        XCTAssertFalse(withComments.blocks.dropLast().contains(where: \.endsWithComments))
+        let last = try XCTUnwrap(withComments.blocks.last)
+        XCTAssertTrue(last.endsWithComments)
+        let plainLast = try XCTUnwrap(plain.blocks.last)
+        XCTAssertEqual(last.height - plainLast.height, ReaderScrollChapterLayout.commentsHeight, accuracy: 0.01)
     }
 
-    func testPagedRangesCoverAllTextWithoutSplittingCharactersOrCuttingLines() throws {
-        for size in [15.0, 20.0, 28.0, 50.0] {
-            let config = configuration(fontSize: size, pageAnimation: 4)
-            let view: UITextView
-            if #available(iOS 16.0, *) { view = UITextView(usingTextLayoutManager: false) }
-            else { view = UITextView(frame: .zero) }
-            view.frame = CGRect(x: 0, y: 0, width: 402, height: 713)
-            view.textContainerInset = UIEdgeInsets(top: 6, left: 16, bottom: 6, right: 16)
-            view.attributedText = NSAttributedString(string: config.text, attributes: ReaderTypography(configuration: config).bodyAttributes)
-            view.layoutIfNeeded()
-
-            let pages = ReaderPageLayout.pages(in: view)
-            XCTAssertGreaterThan(pages.count, 1)
-            var end = 0
-            let text = config.text as NSString
-            for page in pages {
-                XCTAssertEqual(page.renderedRange.location, end, "No text may be skipped or repeated between pages")
-                XCTAssertEqual(text.rangeOfComposedCharacterSequence(at: page.renderedRange.location).location,
-                               page.renderedRange.location, "A page cannot start inside an emoji or composed character")
-                XCTAssertLessThanOrEqual(page.visibleHeight, view.bounds.height - view.textContainerInset.bottom + 0.5)
-                end = NSMaxRange(page.renderedRange)
-            }
-            XCTAssertEqual(end, text.length)
+    func testVisibleScrollBlockRefreshesAfterRetryAndEditWithTheSameID() throws {
+        let failed = ReaderScrollChapter(id: 0, title: "第一章", content: "", error: "断网")
+        let fixture = host(chapters: [failed], active: 0)
+        defer { fixture.coordinator.displayLink?.invalidate(); fixture.window.isHidden = true }
+        let path = IndexPath(item: 0, section: 0)
+        func visibleText() throws -> String {
+            let cell = try XCTUnwrap(fixture.view.cellForItem(at: path))
+            return try XCTUnwrap(cell.contentView.subviews.first(where: { $0.accessibilityTraits.contains(.staticText) })?.accessibilityLabel)
+        }
+        XCTAssertTrue(try visibleText().contains("本章加载失败"))
+        for text in ["重试成功的正文", "编辑后的正文"] {
+            let chapter = ReaderScrollChapter(id: failed.id, title: failed.title, content: text)
+            fixture.coordinator.parent = surface(chapters: [chapter], active: 0)
+            fixture.coordinator.update(fixture.view)
+            XCTAssertEqual(try visibleText(), failed.title + "\n" + text)
         }
     }
 
-    func testPagedViewportRendersTextAndClipsBelowItsActualLastLine() async throws {
-        let controller = UIHostingController(rootView: configuration(fontSize: 20, pageAnimation: 4))
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 800))
-        window.rootViewController = controller
-        window.backgroundColor = .white
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true }
-        controller.view.layoutIfNeeded()
-        try await Task.sleep(nanoseconds: 100_000_000)
-
-        func viewport(in view: UIView) -> ReaderViewport? {
-            if let value = view as? ReaderViewport { return value }
-            return view.subviews.lazy.compactMap { viewport(in: $0) }.first
+    func testVisibleNeighborCommentButtonUsesItsOwnChapterAfterReload() throws {
+        var chapters = [0, 1].map { ReaderScrollChapter(id: $0, title: "第\($0)章", content: "相同正文") }
+        let fixture = host(chapters: chapters, active: 0)
+        defer { fixture.coordinator.displayLink?.invalidate(); fixture.window.isHidden = true }
+        var selected: [Int] = []
+        let cellPath = IndexPath(item: 1, section: 0)
+        func update(available: Bool) {
+            chapters[1].hasComments = available
+            fixture.coordinator.parent = surface(chapters: chapters, active: 0, onOpenComments: { selected.append($0) })
+            fixture.coordinator.update(fixture.view)
+            fixture.view.layoutIfNeeded()
         }
-        let view = try XCTUnwrap(viewport(in: controller.view))
-        let text = view.textView
-        let clipHeight = try XCTUnwrap(text.superview?.bounds.height)
-        let page = try XCTUnwrap(ReaderPageLayout.pages(in: text).first)
-        XCTAssertEqual(clipHeight, page.visibleHeight, accuracy: 0.5)
-        XCTAssertLessThan(clipHeight, view.bounds.height)
 
-        let image = try XCTUnwrap(UIGraphicsImageRenderer(bounds: view.bounds).image { context in
-            UIColor.white.setFill()
-            context.fill(view.bounds)
-            view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
-        }.cgImage)
-        func ink(in rect: CGRect) throws -> Int {
-            let crop = try XCTUnwrap(image.cropping(to: rect))
-            var pixels = [UInt8](repeating: 255, count: crop.width * crop.height * 4)
-            return try pixels.withUnsafeMutableBytes { buffer in
-                let context = try XCTUnwrap(CGContext(data: buffer.baseAddress,
-                    width: crop.width, height: crop.height, bitsPerComponent: 8,
-                    bytesPerRow: crop.width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-                context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
-                return stride(from: 0, to: buffer.count, by: 4).filter {
-                    buffer[$0] < 100 && buffer[$0 + 1] < 100 && buffer[$0 + 2] < 100
-                }.count
-            }
-        }
-        XCTAssertGreaterThan(try ink(in: CGRect(x: 0, y: 0, width: image.width, height: image.height / 3)), 200)
-        let firstUnusedRow = Int(ceil(clipHeight * CGFloat(image.height) / view.bounds.height)) + 1
-        XCTAssertEqual(try ink(in: CGRect(x: 0, y: firstUnusedRow, width: image.width,
-                                        height: image.height - firstUnusedRow)), 0,
-                       "The next page must not leak below the actual last complete line")
-    }
-
-    func testPagedTurnsStartAtACompleteLineAndReturnToTheSamePosition() async throws {
-        let config = configuration(fontSize: 20, pageAnimation: 4)
-        let coordinator = ReaderTextView.Coordinator(parent: config)
-        let view: UITextView
-        if #available(iOS 16.0, *) { view = UITextView(usingTextLayoutManager: false) }
-        else { view = UITextView(frame: .zero) }
-        view.frame = CGRect(x: 0, y: 0, width: 402, height: 713)
-        view.contentInsetAdjustmentBehavior = .never
-        view.textContainerInset = UIEdgeInsets(top: 6, left: 16, bottom: 6, right: 16)
-        view.textContainer.lineFragmentPadding = 4
-        view.attributedText = NSAttributedString(string: config.text, attributes: ReaderTypography(configuration: config).bodyAttributes)
-        view.delegate = coordinator
-        coordinator.installDisplayLink(for: view)
-        let window = UIWindow(frame: view.frame)
-        let controller = UIViewController()
-        controller.view = view
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        view.layoutIfNeeded()
-        defer { coordinator.invalidate(); window.isHidden = true }
-
-        let next = UISwipeGestureRecognizer()
-        next.direction = .left
-        let previous = UISwipeGestureRecognizer()
-        previous.direction = .right
-        var offsets: [CGFloat] = [view.contentOffset.y]
-        let pages = ReaderPageLayout.pages(in: view)
-        for page in pages.dropFirst() {
-            coordinator.perform(NSSelectorFromString("swiped:"), with: next)
-            coordinator.updateLoadingFooter(in: view, visible: false)
-            view.layoutIfNeeded()
-            offsets.append(view.contentOffset.y)
-            XCTAssertEqual(view.contentOffset.y, page.offset, accuracy: 0.5)
-            // A used rect includes line spacing, so the preceding line's blank
-            // tail may overlap the top inset. Inspect this page's first glyph.
-            let glyph = view.layoutManager.glyphIndexForCharacter(at: page.renderedRange.location)
-            let first = view.layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-            XCTAssertGreaterThanOrEqual(first.minY + view.textContainerInset.top - view.contentOffset.y,
-                                        view.textContainerInset.top - 0.5, "A new page must show the whole first line")
-        }
-        for expected in offsets.dropLast().reversed() {
-            coordinator.perform(NSSelectorFromString("swiped:"), with: previous)
-            XCTAssertEqual(view.contentOffset.y, expected, accuracy: 0.5)
-        }
+        update(available: true)
+        let cell = try XCTUnwrap(fixture.view.cellForItem(at: cellPath))
+        let button = try XCTUnwrap(cell.contentView.subviews.compactMap { $0 as? UIButton }.first)
+        XCTAssertFalse(button.isHidden)
+        XCTAssertEqual(button.accessibilityValue, chapters[1].title)
+        button.sendActions(for: .touchUpInside)
+        XCTAssertEqual(selected, [1])
+        update(available: false)
+        XCTAssertTrue(button.isHidden)
+        button.sendActions(for: .touchUpInside)
+        XCTAssertEqual(selected, [1])
     }
 
     func testPrependingAndRecyclingStayWithinOnePhysicalPixel() async throws {
@@ -440,42 +567,6 @@ final class ReaderScrollGeometryTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, offset.y, accuracy: 0.01)
         XCTAssertTrue(coordinator.blocks[0].chapter === original)
         XCTAssertEqual(Set(coordinator.blocks.map { $0.chapter.chapter.id }), Set(0...4))
-    }
-
-    func testPreloadingShortChaptersPreservesTheInitialChapterHeading() async throws {
-        for content in [DemoContent.readerText, "短章正文，继续向下可以自然读到下一章。"] {
-            try await checkInitialHeadingDuringPreload(content: content)
-        }
-    }
-
-    private func checkInitialHeadingDuringPreload(content: String) async throws {
-        func shortChapter(_ index: Int) -> ReaderScrollChapter {
-            .init(id: index, title: "第\(index + 1)章 · 连续阅读", content: content)
-        }
-        let fixture = host(chapters: [shortChapter(20)], active: 20)
-        defer { fixture.coordinator.displayLink?.invalidate(); fixture.window.isHidden = true }
-        let coordinator = fixture.coordinator, view = fixture.view
-        let layout = view.collectionViewLayout as! ReaderContinuousLayout
-        let initialScreenY = try XCTUnwrap(layout.frames.first).minY - view.contentOffset.y
-        for step in 1...14 {
-            let indices = (20 - step)...(20 + step)
-            coordinator.parent = surface(chapters: indices.map(shortChapter), active: 20)
-            coordinator.update(view)
-            view.layoutIfNeeded()
-            let row = try XCTUnwrap(coordinator.blocks.firstIndex { $0.chapter.chapter.id == 20 })
-            XCTAssertEqual(layout.frames[row].minY - view.contentOffset.y, initialScreenY,
-                           accuracy: 1 / fixture.window.screen.scale)
-            // UIKit snaps offsets to physical pixels, while TextKit chapter heights are fractional.
-            let scale = fixture.window.screen.scale
-            if step == 1 {
-                let snapped = (layout.frames[row].minY * scale).rounded(.down) / scale
-                view.setContentOffset(CGPoint(x: 0, y: snapped), animated: false)
-            }
-            coordinator.update(view)
-            try await Task.sleep(nanoseconds: 20_000_000)
-            XCTAssertTrue(view.accessibilityValue?.hasPrefix("chapter=20 ") == true,
-                          "Pixel rounding must not report the end of the previous chapter: \(view.accessibilityValue ?? "nil")")
-        }
     }
 
     func testReflowKeepsTheSameTextLineAtTheSameScreenPosition() async throws {
@@ -593,178 +684,34 @@ final class ReaderScrollGeometryTests: XCTestCase {
         return (window, view, coordinator)
     }
 
-    private func surface(chapters: [ReaderScrollChapter], active: Int, fontSize: Double = 20) -> ReaderScrollView {
+    private func surface(chapters: [ReaderScrollChapter], active: Int, fontSize: Double = 20,
+                         onOpenComments: @escaping (Int) -> Void = { _ in }) -> ReaderScrollView {
         .init(configuration: configuration(fontSize: fontSize), chapters: chapters,
               resetID: 0, activeIndex: active, loadingAhead: false, loadingBehind: false,
               onNeedChapters: { _ in }, onPositionChanged: { _, _ in },
-              onRetainChapters: { _ in })
+              onRetainChapters: { _ in }, onOpenComments: onOpenComments)
     }
 
-    func testHorizontalPageTurnAcceptsFortyFiveDegreeSwipes() {
-        XCTAssertEqual(ReaderPageTurnGesture.direction(for: CGPoint(x: -80, y: 0)), 1)
-        XCTAssertEqual(ReaderPageTurnGesture.direction(for: CGPoint(x: 80, y: 0)), -1)
-        XCTAssertEqual(ReaderPageTurnGesture.direction(for: CGPoint(x: -80, y: -80)), 1)
-        XCTAssertEqual(ReaderPageTurnGesture.direction(for: CGPoint(x: -80, y: 80)), 1)
-        XCTAssertEqual(ReaderPageTurnGesture.direction(for: CGPoint(x: 80, y: 80)), -1)
-        XCTAssertEqual(ReaderPageTurnGesture.direction(for: CGPoint(x: 80, y: -80)), -1)
-        XCTAssertNil(ReaderPageTurnGesture.direction(for: CGPoint(x: -80, y: -81)))
-        XCTAssertNil(ReaderPageTurnGesture.direction(for: CGPoint(x: 0, y: -80)))
-        XCTAssertNil(ReaderPageTurnGesture.direction(for: CGPoint(x: -20, y: 0)))
-        XCTAssertEqual(ReaderPageTurnGesture.progress(translation: -100, direction: 1, width: 400), 0.25)
-        XCTAssertEqual(ReaderPageTurnGesture.progress(translation: 100, direction: -1, width: 400), 0.25)
-        XCTAssertEqual(ReaderPageTurnGesture.progress(translation: 50, direction: 1, width: 400), 0)
-        XCTAssertFalse(ReaderPageTurnGesture.shouldFinish(translation: -80, velocity: 0, direction: 1, width: 400))
-        XCTAssertTrue(ReaderPageTurnGesture.shouldFinish(translation: -80, velocity: -700, direction: 1, width: 400))
-        XCTAssertFalse(ReaderPageTurnGesture.shouldFinish(translation: -180, velocity: 800, direction: 1, width: 400))
+    // 保留自 fork：中文字形必须保持指定字号，两字缩进需与实际字形尺寸一致。
+    func testDefaultChineseGlyphsUseTheRequestedFontSize() throws {
+        let config = configuration(fontSize: 20)
+        let text = NSAttributedString(string: "天地玄黄", attributes: ReaderTypography(configuration: config).bodyAttributes)
+        let line = CTLineCreateWithAttributedString(text)
+        XCTAssertEqual(CTLineGetTypographicBounds(line, nil, nil, nil), 4 * config.fontSize, accuracy: 0.1,
+                       "Chinese glyphs should retain the requested em size instead of shrinking through font fallback")
+        let paragraph = try XCTUnwrap(text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(paragraph.firstLineHeadIndent, 2 * config.fontSize, accuracy: 0.1,
+                       "The two-character indent should match the actual Chinese glyph size")
     }
 
-    func testPageDragTracksTheFingerAndPartialReleaseKeepsTheReadingPosition() async throws {
-        for mode in [0, 1, 2] {
-            let fixture = hostPaged(mode: mode)
-            defer { fixture.coordinator.invalidate(); fixture.window.isHidden = true }
-            let pan = ReaderPanFixture()
-            fixture.viewport.addGestureRecognizer(pan)
-            fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-            let offset = fixture.viewport.textView.contentOffset
-            for distance: CGFloat in [40, 100, 60] {
-                pan.fixtureState = .changed
-                pan.fixtureTranslation = CGPoint(x: -distance, y: 0)
-                fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-                let drag = try XCTUnwrap(fixture.viewport.pageDrag)
-                XCTAssertEqual(drag.progress, distance / fixture.viewport.bounds.width, accuracy: 0.001)
-                if mode != 2 { XCTAssertEqual(drag.previous.transform.tx, -distance, accuracy: 0.5) }
-                XCTAssertEqual(fixture.viewport.textView.contentOffset, offset, "A held gesture must not change the document's position")
-                XCTAssertFalse(fixture.viewport.textView.superview?.isHidden ?? true,
-                               "The snapshot overlay must not hide the live document from accessibility")
-                if distance == 100 {
-                    let image = try XCTUnwrap((drag.next as? UIImageView)?.image?.cgImage)
-                    let width = image.width, height = image.height / 4
-                    var pixels = [UInt8](repeating: 255, count: width * height * 4)
-                    let ink = pixels.withUnsafeMutableBytes { buffer -> Int in
-                        guard let bitmap = CGContext(data: buffer.baseAddress, width: width, height: height,
-                            bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
-                        guard let top = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: height)) else { return 0 }
-                        bitmap.draw(top, in: CGRect(x: 0, y: 0, width: width, height: height))
-                        return stride(from: 0, to: buffer.count, by: 4).filter {
-                            buffer[$0] < 100 && buffer[$0 + 1] < 100 && buffer[$0 + 2] < 100
-                        }.count
-                    }
-                    XCTAssertGreaterThan(ink, 200, "The destination snapshot must render the next page's text at its top, not an empty scrolled layer")
-                }
-            }
-            pan.fixtureState = .ended
-            fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-            try await Task.sleep(nanoseconds: 350_000_000)
-            XCTAssertNil(fixture.viewport.pageDrag)
-            XCTAssertEqual(fixture.viewport.textView.contentOffset, offset)
-        }
-    }
-
-    func testPageDragCommitsOnlyOnReleaseAndCancellationKeepsTheCurrentPage() async throws {
-        let fixture = hostPaged(mode: 1)
-        defer { fixture.coordinator.invalidate(); fixture.window.isHidden = true }
-        let view = fixture.viewport.textView
-        let pages = ReaderPageLayout.pages(in: view)
-        XCTAssertGreaterThan(pages.count, 1)
-        let pan = ReaderPanFixture()
-        fixture.viewport.addGestureRecognizer(pan)
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        pan.fixtureState = .changed
-        pan.fixtureTranslation = CGPoint(x: -view.bounds.width * 0.65, y: 0)
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        XCTAssertEqual(view.contentOffset.y, pages[0].offset, accuracy: 0.5)
-        pan.fixtureState = .ended
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        try await Task.sleep(nanoseconds: 350_000_000)
-        XCTAssertEqual(view.contentOffset.y, pages[1].offset, accuracy: 0.5)
-        pan.fixtureState = .began
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        pan.fixtureState = .changed
-        pan.fixtureTranslation = CGPoint(x: view.bounds.width * 0.65, y: 0)
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        pan.fixtureState = .cancelled
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        try await Task.sleep(nanoseconds: 350_000_000)
-        XCTAssertNil(fixture.viewport.pageDrag)
-        XCTAssertEqual(view.contentOffset.y, pages[1].offset, accuracy: 0.5)
-        pan.fixtureState = .began
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        pan.fixtureState = .changed
-        pan.fixtureTranslation = CGPoint(x: -100, y: 0)
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        pan.fixtureTranslation = CGPoint(x: 100, y: 0)
-        fixture.coordinator.perform(NSSelectorFromString("panned:"), with: pan)
-        XCTAssertEqual(fixture.viewport.pageDrag?.direction, -1, "Crossing back over the starting point must reveal the other adjacent page")
-        XCTAssertEqual(view.contentOffset.y, pages[1].offset, accuracy: 0.5)
-        fixture.coordinator.cancelPageDrag()
-    }
-
-    private func hostPaged(mode: Int) -> (window: UIWindow, viewport: ReaderViewport, coordinator: ReaderTextView.Coordinator) {
-        let config = configuration(fontSize: 20, pageAnimation: mode)
-        let coordinator = ReaderTextView.Coordinator(parent: config)
-        let textView: UITextView
-        if #available(iOS 16.0, *) { textView = UITextView(usingTextLayoutManager: false) }
-        else { textView = UITextView(frame: .zero) }
-        let viewport = ReaderViewport(textView: textView)
-        viewport.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
-        textView.frame = viewport.bounds
-        textView.contentInsetAdjustmentBehavior = .never
-        textView.textContainerInset = UIEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
-        textView.attributedText = NSAttributedString(string: config.text, attributes: ReaderTypography(configuration: config).bodyAttributes)
-        textView.delegate = coordinator
-        coordinator.installDisplayLink(for: textView)
-        coordinator.installGestures(on: viewport)
-        coordinator.updateInteractionMode(on: textView, isScrollMode: false)
-        let window = UIWindow(frame: viewport.frame)
-        window.backgroundColor = .white
-        let controller = UIViewController()
-        controller.view = viewport
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        viewport.layoutIfNeeded()
-        return (window, viewport, coordinator)
-    }
-
-    func testPagedViewportKeepsPageTurnsOnBlankAreaBelowShortText() {
-        let config = configuration(fontSize: 20, pageAnimation: 4)
-        let coordinator = ReaderTextView.Coordinator(parent: config)
-        let textView: UITextView
-        if #available(iOS 16.0, *) { textView = UITextView(usingTextLayoutManager: false) }
-        else { textView = UITextView(frame: .zero) }
-        let viewport = ReaderViewport(textView: textView)
-        viewport.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
-        textView.frame = viewport.bounds
-        coordinator.installGestures(on: viewport)
-        coordinator.updateInteractionMode(on: textView, isScrollMode: false)
-        viewport.layoutIfNeeded()
-
-        let pans = viewport.gestureRecognizers?.compactMap { $0 as? UIPanGestureRecognizer } ?? []
-        XCTAssertEqual(pans.count, 1, "Page turns must live on the full viewport, not only the laid-out text")
-        XCTAssertTrue(pans[0].isEnabled)
-        XCTAssertFalse(textView.gestureRecognizers?.contains { $0 is UISwipeGestureRecognizer } ?? false)
-
-        let blank = CGPoint(x: 200, y: 720)
-        let hit = viewport.hitTest(blank, with: nil)
-        XCTAssertNotNil(hit)
-        XCTAssertTrue(hit === viewport || hit?.isDescendant(of: viewport) == true)
-
-        coordinator.updateInteractionMode(on: textView, isScrollMode: true)
-        XCTAssertFalse(pans[0].isEnabled)
-        XCTAssertTrue(textView.panGestureRecognizer.isEnabled)
-        let textHit = viewport.hitTest(CGPoint(x: 100, y: 100), with: nil)
-        XCTAssertTrue(textHit === textView || textHit?.isDescendant(of: textView) == true,
-                      "The viewport must preserve text-view touches so vertical scrolling still works")
-    }
-
-    private func configuration(fontSize: Double = 20, pageAnimation: Int = 3) -> ReaderTextView {
-        .init(text: pageAnimation == 3 ? "" : String(repeating: "正文包含中文、英文 words 与家庭表情👨‍👩‍👧‍👦，用于验证分页时正文不会被截断。\n", count: 90), title: "", previousTitle: nil, previousText: "", isPreviousReady: false,
+    private func configuration(fontSize: Double = 20) -> ReaderTextView {
+        .init(text: "", title: "", previousTitle: nil, previousText: "", isPreviousReady: false,
               continuationTitle: nil, continuationText: "", isContinuationReady: false, isVolume: false,
               fontSize: fontSize, fontPath: "", letterSpacing: 0, lineSpacing: 8, paragraphSpacing: 12,
               paragraphIndent: "　　", paddingLeft: 20, paddingRight: 20, paddingTop: 16, paddingBottom: 16,
               headerInset: 0, footerInset: 0, fontWeight: 0, titleMode: 0, titleSize: 4,
               titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
-              fullJustify: true, pageAnimation: pageAnimation, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
+              fullJustify: true, pageAnimation: 3, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
               backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
               renderRevision: 0, readerPosition: .constant(0), pageRanges: .constant([]),
               currentPage: .constant(1), totalPages: .constant(1), isAutoReading: false,
@@ -826,5 +773,101 @@ final class ReaderComicGeometryTests: XCTestCase {
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(lastPage, 3)
         XCTAssertGreaterThan(lastPosition, blocks[2].range.location)
+    }
+}
+
+@MainActor
+final class ReaderInlineInteractionTests: XCTestCase {
+    func testRemoteIllustrationAndVectorActionShareOneTextLayout() async throws {
+        struct Transport: HTTPTransport {
+            let png: Data
+            func data(for request: URLRequest) async throws -> HTTPResponse {
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(url.lastPathComponent, "illustration.png")
+                return .init(data: png, statusCode: 200, headers: [:], finalURL: url)
+            }
+        }
+
+        let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="30"><rect width="120" height="30" fill="red"/></svg>"#
+        let body = "开头🌱<img src='data:image/svg+xml;base64," + Data(svg.utf8).base64EncodedString()
+            + #",{"click":"showDiscussion()","style":"TEXT"}'>插图<img src="https://media.invalid/illustration.png">结尾"#
+        let source = BookSource(bookSourceUrl: "https://media.invalid", bookSourceName: "图文")
+        let book = Book(bookUrl: "https://media.invalid/novel", name: "插画集", author: "", origin: source.id)
+        let chapter = BookChapter(url: book.bookUrl + "/1", title: "春日", bookUrl: book.bookUrl, index: 0)
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 30, height: 60)).pngData { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 30, height: 60))
+        }
+        let library = ReaderMediaLibrary(loader: .init(transport: Transport(png: png)))
+        await library.prepare([.init(id: 0, title: chapter.title, content: body)], directory: [chapter], book: book, source: source)
+        var tapped: String?
+        let display = library.presentation { index, item in
+            XCTAssertEqual(index, 0)
+            tapped = item.action
+        }
+        let doc = display.document(body, chapter: 0)
+        let rich = display.render(body, inline: doc, attributes: [.font: UIFont.systemFont(ofSize: 18)],
+                                  width: 300, chapter: 0)
+        XCTAssertEqual(rich.string, "开头🌱\u{fffc}插图\u{fffc}结尾")
+        let storage = NSTextStorage(attributedString: rich)
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 300, height: 900))
+        storage.addLayoutManager(manager)
+        manager.addTextContainer(container)
+        manager.ensureLayout(for: container)
+        let items = doc.items
+        XCTAssertEqual(items.count, 2)
+        for (index, item) in items.enumerated() {
+            let location = doc.displayedOffset(item.range.location)
+            let token = try XCTUnwrap(rich.attribute(.attachment, at: location, effectiveRange: nil) as? NSTextAttachment)
+            let image = try XCTUnwrap(token.image)
+            XCTAssertEqual(image.size.width / image.size.height, index == 0 ? 4 : 0.5, accuracy: 0.1)
+            let glyph = manager.glyphIndexForCharacter(at: location)
+            let frame = manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+            XCTAssertEqual(display.activate(at: CGPoint(x: frame.midX, y: frame.midY), manager: manager, container: container),
+                           index == 0)
+        }
+        XCTAssertEqual(tapped, "showDiscussion()")
+    }
+}
+
+extension ReaderInlineInteractionTests {
+    func testAuthenticatedScriptBrowserFinishesOnDismissal() async throws {
+        let session = SourceInteractionSession()
+        let source = BookSource(bookSourceUrl: "https://reader.invalid", bookSourceName: "表单测试")
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: Text("账户").sourceInteraction(session, source: source))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+        let page = Data("<html><body>account-ready</body></html>".utf8).base64EncodedString()
+        let job = Task {
+            try await session.evaluator.evaluateAsync(script: "java.startBrowserAwait(result, '账户').body()",
+                                                      result: .string("data:text/html;base64," + page),
+                                                      executionContext: .init(source: source))
+        }
+        defer { job.cancel() }
+        func browser(in controller: UIViewController) -> UINavigationController? {
+            if let nav = controller as? UINavigationController, nav.topViewController?.view is WKWebView { return nav }
+            return controller.children.lazy.compactMap(browser(in:)).first
+        }
+        var presented: UINavigationController?
+        for _ in 0..<120 {
+            if let sheet = host.presentedViewController, let nav = browser(in: sheet),
+               let web = nav.topViewController?.view as? WKWebView,
+               (try? await web.evaluateJavaScript("document.body.textContent") as? String) == "account-ready" {
+                presented = nav
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let done = try XCTUnwrap(presented?.topViewController?.navigationItem.rightBarButtonItem)
+        let selector = try XCTUnwrap(done.action)
+        XCTAssertTrue(UIApplication.shared.sendAction(selector, to: done.target, from: done, for: nil))
+        let reply = try await job.value
+        XCTAssertTrue(reply.value.stringValue.contains("account-ready"))
+        XCTAssertFalse(session.isPresenting)
     }
 }

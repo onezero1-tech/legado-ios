@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 #if SWIFT_PACKAGE
@@ -30,7 +31,7 @@ enum AppBookChapterRepository {
     static func live() -> any BookChapterRepository {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado", isDirectory: true)
-        guard let database = try? LegadoDatabase(url: base.appendingPathComponent("legado.sqlite3")) else {
+        guard let database = try? LegadoDatabase.shared(url: base.appendingPathComponent("legado.sqlite3")) else {
             return FileBookChapterRepository.live()
         }
         return SQLiteBookChapterRepository(
@@ -58,6 +59,7 @@ enum BookshelfSort: Int, CaseIterable, Identifiable {
 
 @MainActor
 final class BookLibraryModel: ObservableObject {
+    let bookURLChanges = PassthroughSubject<(from: String, to: String), Never>()
     @Published private(set) var books: [Book] = []
     @Published private(set) var groups: [BookGroup] = []
     @Published private(set) var errorMessage: String?
@@ -69,7 +71,7 @@ final class BookLibraryModel: ObservableObject {
     let localFiles: LocalFileService
     private let localService = LocalBookService.live()
     private let txtTocRuleRepository: SQLiteConfigurationRepository?
-    private let updateCoordinator: BookUpdateCoordinator
+    let updateCoordinator: BookUpdateCoordinator
     private let chapterRepository: any BookChapterRepository
     private let chapterCache: ChapterContentCache
     private let groupRepository: any BookGroupRepository
@@ -113,7 +115,7 @@ final class BookLibraryModel: ObservableObject {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado", isDirectory: true)
         let legacyBooks = base.appendingPathComponent("books.json")
-        guard let database = try? LegadoDatabase(url: base.appendingPathComponent("legado.sqlite3")) else {
+        guard let database = try? LegadoDatabase.shared(url: base.appendingPathComponent("legado.sqlite3")) else {
             return BookLibraryModel(
                 repository: FileBookRepository(fileURL: legacyBooks),
                 localDirectory: base.appendingPathComponent("LocalBooks", isDirectory: true),
@@ -139,6 +141,12 @@ final class BookLibraryModel: ObservableObject {
 
     static func demo(books: [Book]) -> BookLibraryModel {
         BookLibraryModel(repository: InMemoryBookRepository(books: books))
+    }
+
+    func waitForLibraryWrites() async {
+        await waitForSourceSwitch()
+        _ = await bookSaveTask?.value
+        _ = await groupSaveTask?.value
     }
 
     func load() async {
@@ -187,6 +195,18 @@ final class BookLibraryModel: ObservableObject {
         books.contains { $0.bookUrl == book.bookUrl }
     }
 
+    func pendingReadingProgress(for book: Book) -> BookProgress? {
+        pendingProgress[book.bookUrl]
+    }
+
+    func toggleCanUpdate(for book: Book) async {
+        await waitForSourceSwitch()
+        guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else { return }
+        var updated = books
+        updated[index].canUpdate.toggle()
+        await persist(updated, progressBook: updated[index])
+    }
+
     /// A reader holds a snapshot. Save only the setting it changed, retaining
     /// current shelf metadata/progress and leaving unshelved previews unshelved.
     @discardableResult
@@ -197,12 +217,23 @@ final class BookLibraryModel: ObservableObject {
         var config = updated[index].readConfig ?? BookReadConfig()
         change(&config)
         updated[index].readConfig = config
-        return await persist(updated)
+        return await persist(updated, progressBook: updated[index])
     }
 
     @discardableResult
-    func addOrUpdate(_ book: Book) async -> Bool {
+    func addOrUpdate(_ book: Book, chapters: [BookChapter] = []) async -> Bool {
         await waitForSourceSwitch()
+        if chapters.isEmpty { return await saveBook(book, chapters: []) }
+        let save = Task { @MainActor in
+            defer { sourceSwitchSaveTask = nil }
+            _ = await bookSaveTask?.value
+            return await saveBook(book, chapters: chapters)
+        }
+        sourceSwitchSaveTask = save
+        return await save.value
+    }
+
+    private func saveBook(_ book: Book, chapters: [BookChapter]) async -> Bool {
         var book = book
         if let existing = books.first(where: { $0.bookUrl == book.bookUrl }),
            existing.durChapterTime > book.durChapterTime {
@@ -220,7 +251,17 @@ final class BookLibraryModel: ObservableObject {
         } else {
             updated.append(book)
         }
-        let succeeded = await persist(updated)
+        let succeeded: Bool
+        if chapters.isEmpty {
+            succeeded = await persist(updated)
+        } else {
+            let snapshot = updated
+            let bookURL = book.bookUrl
+            succeeded = await persist(snapshot) { [repository, chapterRepository] in
+                try await Self.writeBooksAndChapters(snapshot, chapters: chapters, bookURL: bookURL,
+                                                     repository: repository, chapterRepository: chapterRepository)
+            }
+        }
         if succeeded, let pending, pendingProgress[book.bookUrl] == pending {
             pendingProgress[book.bookUrl] = nil
             persistPendingProgress()
@@ -261,7 +302,10 @@ final class BookLibraryModel: ObservableObject {
                 try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: report.book.bookUrl,
                                                      repository: repository, chapterRepository: chapterRepository)
             }
-            if succeeded, oldBookURL != report.book.bookUrl { await cleanupRemovedBooks([oldBookURL]) }
+            if succeeded, oldBookURL != report.book.bookUrl {
+                bookURLChanges.send((oldBookURL, report.book.bookUrl))
+                await cleanupRemovedBooks([oldBookURL])
+            }
             return succeeded
         }
         sourceSwitchSaveTask = save
@@ -320,7 +364,7 @@ final class BookLibraryModel: ObservableObject {
         updated[index].durChapterTime = Int64(Date().timeIntervalSince1970 * 1_000)
         updated[index].lastCheckCount = 0
         updated[index].totalChapterNum = max(updated[index].totalChapterNum, chapter.index + 1)
-        await persist(updated)
+        await persist(updated, progressBook: updated[index])
     }
 
     private func applyProgress(_ progress: BookProgress, to book: inout Book) {
@@ -338,7 +382,7 @@ final class BookLibraryModel: ObservableObject {
               books[index].origin == "local", books[index].coverUrl?.isEmpty != false else { return }
         var updated = books
         updated[index].coverUrl = dataURL
-        await persist(updated)
+        await persist(updated, progressBook: updated[index])
     }
 
     private func persistPendingProgress() {
@@ -423,7 +467,7 @@ final class BookLibraryModel: ObservableObject {
             catch { errorMessage = error.localizedDescription; return false }
             guard !Task.isCancelled else { return false }
             var updated = books
-            updated[index] = merger.merge(book: prepared, oldChapters: [], newChapters: report.chapters,
+            updated[index] = merger.merge(book: prepared, oldChapters: oldChapters, newChapters: report.chapters,
                                            now: report.book.lastCheckTime).book
             let replacement = updated[index]
             let snapshot = updated
@@ -436,6 +480,7 @@ final class BookLibraryModel: ObservableObject {
                                                      repository: repository, chapterRepository: chapterRepository)
             }
             if succeeded, requestedBook.bookUrl != replacement.bookUrl {
+                bookURLChanges.send((requestedBook.bookUrl, replacement.bookUrl))
                 await cleanupRemovedBooks([requestedBook.bookUrl])
             }
             return succeeded
@@ -582,7 +627,7 @@ final class BookLibraryModel: ObservableObject {
         var updated = books
         if included { updated[index].group |= group.groupId }
         else { updated[index].group &= ~group.groupId }
-        await persist(updated)
+        await persist(updated, progressBook: updated[index])
     }
 
     func setBook(_ book: Book, groupIDs: Set<Int64>) async {
@@ -594,7 +639,7 @@ final class BookLibraryModel: ObservableObject {
         let selectedMask = groupIDs.reduce(Int64(0), |)
         var updated = books
         updated[index].group = (updated[index].group & ~customMask) | selectedMask
-        await persist(updated)
+        await persist(updated, progressBook: updated[index])
     }
 
     func remove(bookURL: String) async {
@@ -766,7 +811,7 @@ final class BookLibraryModel: ObservableObject {
     func reportError(_ error: Error) { errorMessage = error.localizedDescription }
 
     @discardableResult
-    private func persist(_ updated: [Book], write: (@Sendable () async throws -> Void)? = nil) async -> Bool {
+    private func persist(_ updated: [Book], progressBook: Book? = nil, write: (@Sendable () async throws -> Void)? = nil) async -> Bool {
         // Publish before suspending so the next mutation sees the latest
         // shelf. Serialize disk writes to keep their order identical to it.
         books = updated
@@ -774,9 +819,10 @@ final class BookLibraryModel: ObservableObject {
         let generation = bookSaveGeneration
         let previousSave = bookSaveTask
         let save = Task { @MainActor [weak self, repository] in
-            _ = await previousSave?.value
+            let previousSucceeded = await previousSave?.value ?? true
             do {
                 if let write { try await write() }
+                else if let progressBook, previousSucceeded { try await repository.saveProgress(progressBook, in: updated) }
                 else { try await repository.save(updated) }
                 self?.persistedBooks = updated
                 if self?.bookSaveGeneration == generation { self?.errorMessage = nil }

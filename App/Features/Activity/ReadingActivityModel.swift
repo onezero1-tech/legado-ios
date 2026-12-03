@@ -36,7 +36,7 @@ final class ReadingActivityModel: ObservableObject {
         let bookmarksURL = base.appendingPathComponent("bookmarks.json")
         let recordsURL = base.appendingPathComponent("read-records.json")
         let repository: any ReadingActivityRepository
-        if let database = try? LegadoDatabase(url: base.appendingPathComponent("legado.sqlite3")) {
+        if let database = try? LegadoDatabase.shared(url: base.appendingPathComponent("legado.sqlite3")) {
             repository = SQLiteReadingActivityRepository(
                 database: database,
                 legacyBookmarksURL: bookmarksURL,
@@ -60,6 +60,11 @@ final class ReadingActivityModel: ObservableObject {
 
     func summaries(searchKey: String, sortMode: Int) -> [ReadRecordSummary] {
         service.displayedSummaries(readRecords, searchKey: searchKey, sortMode: sortMode)
+    }
+
+    func waitForLibraryWrites() async {
+        await bookmarkSaveTask?.value
+        await recordSaveTask?.value
     }
 
     func load() async {
@@ -106,8 +111,12 @@ final class ReadingActivityModel: ObservableObject {
     }
 
     func removeBookmark(_ bookmark: Bookmark) async {
-        let updated = bookmarks.filter { $0.id != bookmark.id }
-        await persistBookmarks(updated)
+        await removeBookmarks([bookmark])
+    }
+
+    func removeBookmarks(_ removed: [Bookmark]) async {
+        let ids = Set(removed.map(\.id))
+        await persistBookmarks(bookmarks.filter { !ids.contains($0.id) })
     }
 
     func updateBookmark(_ bookmark: Bookmark) async {

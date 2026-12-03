@@ -9,6 +9,13 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
     public var supplementalContent: String?
     public var savedAt: Int64
     public var sourceID: String?
+    var configuration: String?
+    var editedByReader: Bool?
+
+    func isReadable(from sourceID: String, configuration: String?) -> Bool {
+        (self.sourceID == nil || self.sourceID == sourceID)
+            && (editedByReader == true || configuration == nil || self.configuration == nil || self.configuration == configuration)
+    }
 
     public init(
         bookURL: String,
@@ -29,6 +36,62 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
     }
 }
 
+/// Include only inputs to the chapter request and its extraction. Sorting or renaming
+/// a source must not invalidate a downloaded book. Persist only the digest.
+private struct ChapterRules: Codable, Equatable {
+    let type: Int
+    let content: ContentRule?
+    let headers, library, loginForm: String?
+    let usesCookies: Bool?
+}
+
+private final class ChapterConfigurationMemo: @unchecked Sendable {
+    static let shared = ChapterConfigurationMemo()
+    private final class Entry {
+        let rules: ChapterRules
+        let revision: UInt64
+        let digest: String
+        init(_ rules: ChapterRules, _ revision: UInt64, _ digest: String) {
+            self.rules = rules
+            self.revision = revision
+            self.digest = digest
+        }
+    }
+    private let values = NSCache<NSString, Entry>()
+    private init() {
+        values.countLimit = 64
+        values.totalCostLimit = 4 * 1_024 * 1_024
+    }
+
+    func digest(for source: BookSource) -> String {
+        let runtime = BookSourceRuntimeStore.shared
+        let revision = runtime.loginRevision(for: source.id)
+        let rules = ChapterRules(type: source.bookSourceType, content: source.ruleContent, headers: source.header,
+                                 library: source.jsLib, loginForm: source.loginUi, usesCookies: source.enabledCookieJar)
+        let key = source.id as NSString
+        if let cached = values.object(forKey: key), cached.revision == revision, cached.rules == rules { return cached.digest }
+        struct Inputs: Encodable {
+            let rules: ChapterRules
+            let form, headers: String
+            // Omitted until the first web login to preserve existing offline cache signatures.
+            let webLoginGeneration: String?
+        }
+        let inputs = Inputs(rules: rules, form: runtime.get(sourceID: source.id, key: "loginInfo"),
+                            headers: runtime.get(sourceID: source.id, key: "loginHeader"),
+                            webLoginGeneration: runtime.webLoginGeneration(for: source.id))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        // Only string, integer and boolean values are encoded.
+        let digest = Data(SHA256.hash(data: try! encoder.encode(inputs))).base64EncodedString()
+        values.setObject(Entry(rules, revision, digest), forKey: key, cost: source.jsLib?.utf8.count ?? 0)
+        return digest
+    }
+}
+
+extension BookSource {
+    public var chapterConfiguration: String { ChapterConfigurationMemo.shared.digest(for: self) }
+}
+
 public enum ChapterContentCacheError: Error, LocalizedError, Equatable {
     case entryTooLarge(Int)
     case invalidEntry
@@ -41,49 +104,269 @@ public enum ChapterContentCacheError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Identifies one cached revision without reading the filesystem from a UI action.
+public struct ChapterContentStamp: Sendable {
+    fileprivate let file: URL
+    fileprivate let value: UUID
+    fileprivate var sourceID: String?
+    fileprivate var loginRevision: UInt64 = 0
+}
+
+fileprivate struct ChapterWriteRequest {
+    let file: URL
+    let id: UUID
+    let sourceID: String
+    let loginRevision: UInt64
+    let replacesEdits: Bool
+}
+
 public actor ChapterContentCache {
     public static let maximumEntryBytes = 8 * 1_024 * 1_024
     public static let defaultMaximumTotalBytes = 256 * 1_024 * 1_024
 
-    private let directory: URL
-    private let maximumTotalBytes: Int?
+    // NSCache synchronizes access. Only the cache actor creates or invalidates stamps.
+    private final class Versions: @unchecked Sendable {
+        let values = NSCache<NSURL, NSUUID>()
+        init() { values.countLimit = 128 }
+    }
+    private nonisolated let versions = Versions()
 
-    public init(directory: URL, maximumTotalBytes: Int? = nil) {
-        self.directory = directory
-        self.maximumTotalBytes = maximumTotalBytes.map { max($0, Self.maximumEntryBytes) }
+    public nonisolated func isCurrent(_ stamp: ChapterContentStamp) -> Bool {
+        guard (versions.values.object(forKey: stamp.file as NSURL) as UUID?) == stamp.value else { return false }
+        guard let sourceID = stamp.sourceID else { return true }
+        return BookSourceRuntimeStore.shared.loginRevision(for: sourceID) == stamp.loginRevision
     }
 
-    public static func live() -> ChapterContentCache {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Legado/Chapters", isDirectory: true)
-        return ChapterContentCache(directory: base)
+    private func stamp(for file: URL, sourceID: String? = nil) -> ChapterContentStamp {
+        let key = file as NSURL
+        let value = versions.values.object(forKey: key) ?? NSUUID()
+        versions.values.setObject(value, forKey: key)
+        return .init(file: file, value: value as UUID, sourceID: sourceID,
+                     loginRevision: sourceID.map { BookSourceRuntimeStore.shared.loginRevision(for: $0) } ?? 0)
+    }
+
+    fileprivate func stampedContent(bookURL: String, chapterURL: String, sourceID: String,
+                                    configuration: String) throws -> (CachedChapterContent, ChapterContentStamp)? {
+        guard var entry = try load(bookURL: bookURL, chapterURL: chapterURL),
+              entry.isReadable(from: sourceID, configuration: configuration) else { return nil }
+        if entry.configuration == nil, entry.editedByReader != true {
+            // Adopt old downloads on first use so upgrading also works offline.
+            entry.configuration = configuration
+            try? write(entry)
+        }
+        let file = fileURL(bookURL: bookURL, chapterURL: chapterURL)
+        return (entry, stamp(for: file, sourceID: entry.editedByReader == true ? nil : sourceID))
+    }
+
+    private var pendingWrites: [URL: UUID] = [:]
+
+    fileprivate func endRequest(_ request: ChapterWriteRequest) {
+        if pendingWrites[request.file] == request.id { pendingWrites[request.file] = nil }
+    }
+
+    fileprivate func beginRequest(bookURL: String, chapterURL: String, sourceID: String,
+                                  replacesEdits: Bool) -> ChapterWriteRequest {
+        let file = fileURL(bookURL: bookURL, chapterURL: chapterURL)
+        let value = UUID()
+        pendingWrites[file] = value
+        return .init(file: file, id: value, sourceID: sourceID,
+                     loginRevision: BookSourceRuntimeStore.shared.loginRevision(for: sourceID), replacesEdits: replacesEdits)
+    }
+
+    fileprivate func storeAndStamp(_ entry: CachedChapterContent, ifCurrent original: ChapterWriteRequest?) throws -> ChapterContentStamp? {
+        if let original {
+            guard pendingWrites[original.file] == original.id,
+                  BookSourceRuntimeStore.shared.loginRevision(for: original.sourceID) == original.loginRevision else { return nil }
+        }
+        if original?.replacesEdits != true, let current = try load(bookURL: entry.bookURL, chapterURL: entry.chapterURL),
+           current.sourceID == entry.sourceID, current.editedByReader == true { return nil }
+        try save(entry)
+        let file = fileURL(bookURL: entry.bookURL, chapterURL: entry.chapterURL)
+        return FileManager.default.fileExists(atPath: file.path) ? stamp(for: file, sourceID: entry.sourceID) : nil
+    }
+
+    private let directory: URL
+    private let offlineFiles: OfflineEditionFiles?
+    private let maximumTotalBytes: Int?
+    private let legacyDirectory: URL?
+    private var storageReady = false
+
+    private final class MemoryEntry: NSObject {
+        let value: CachedChapterContent
+        init(_ value: CachedChapterContent) { self.value = value }
+    }
+
+    // Only the application's shared owner tracks writes. Independent stores
+    // may be opened on the same directory by importers and tests.
+    private let recent: NSCache<NSURL, MemoryEntry>?
+    private var sizeUpperBound: Int?
+    private struct AvailabilityObserver {
+        let sourceID: String
+        let configuration: String?
+        let continuation: AsyncStream<Bool>.Continuation
+    }
+    private var observers: [URL: [UUID: AvailabilityObserver]] = [:]
+
+    public init(directory: URL, maximumTotalBytes: Int? = nil, offlineFiles: OfflineEditionFiles? = nil) {
+        self.offlineFiles = offlineFiles
+        self.directory = directory
+        self.maximumTotalBytes = maximumTotalBytes.map { max($0, Self.maximumEntryBytes) }
+        recent = nil
+        legacyDirectory = nil
+    }
+
+    init(liveDirectory: URL, legacyDirectory: URL, offlineFiles: OfflineEditionFiles? = nil) {
+        self.offlineFiles = offlineFiles
+        directory = liveDirectory
+        self.legacyDirectory = legacyDirectory
+        maximumTotalBytes = nil
+        let entries = NSCache<NSURL, MemoryEntry>()
+        entries.countLimit = 32
+        entries.totalCostLimit = 4 * 1_024 * 1_024
+        recent = entries
+    }
+
+    private static let shared = ChapterContentCache(
+        liveDirectory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Legado/ChapterContent", isDirectory: true),
+        legacyDirectory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Legado/Chapters", isDirectory: true),
+        offlineFiles: .live
+    )
+
+    public static func live() -> ChapterContentCache { shared }
+
+    private func prepareStorage() throws {
+        guard !storageReady, let legacyDirectory else { return }
+        let files = FileManager.default
+        try files.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if files.fileExists(atPath: legacyDirectory.path) {
+            if !files.fileExists(atPath: directory.path) {
+                try files.moveItem(at: legacyDirectory, to: directory)
+            } else {
+                // A downgrade or interrupted migration can leave both stores on disk.
+                for old in try files.contentsOfDirectory(at: legacyDirectory, includingPropertiesForKeys: nil) {
+                    let target = directory.appendingPathComponent(old.lastPathComponent)
+                    if !files.fileExists(atPath: target.path) {
+                        try files.moveItem(at: old, to: target)
+                    } else if old.pathExtension == "json" {
+                        let oldData = try Data(contentsOf: old)
+                        let currentData = try Data(contentsOf: target)
+                        let decoder = JSONDecoder()
+                        let current = try? decoder.decode(CachedChapterContent.self, from: currentData)
+                        if let previous = try? decoder.decode(CachedChapterContent.self, from: oldData),
+                           !previous.content.isEmpty, previous.savedAt > (current?.savedAt ?? .min) {
+                            try oldData.write(to: target, options: .atomic)
+                        }
+                    }
+                }
+                try files.removeItem(at: legacyDirectory)
+            }
+        } else {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        var url = directory
+        var attributes = URLResourceValues()
+        attributes.isExcludedFromBackup = true
+        try url.setResourceValues(attributes)
+        storageReady = true
     }
 
     public func load(bookURL: String, chapterURL: String) throws -> CachedChapterContent? {
+        try read(bookURL: bookURL, chapterURL: chapterURL, markUsed: true)
+    }
+
+    /// Write through the same actor as reader edits. An edit may arrive between
+    /// resolving a download and adding its page to the permanent edition.
+    @discardableResult
+    func retainForOffline(_ page: CachedChapterContent, in files: OfflineEditionFiles) throws -> CachedChapterContent {
+        if let current = try searchContent(bookURL: page.bookURL, chapterURL: page.chapterURL),
+           current.sourceID == page.sourceID,
+           current.editedByReader == true || (current.configuration == page.configuration && current.savedAt >= page.savedAt) {
+            try files.save(current)
+            return current
+        }
+        try files.save(page)
+        return page
+    }
+
+    public func searchContent(bookURL: String, chapterURL: String) throws -> CachedChapterContent? {
+        try read(bookURL: bookURL, chapterURL: chapterURL, markUsed: false)
+    }
+
+    /// Observing a directory row must not make its chapter more recent for eviction.
+    public func availability(bookURL: String, chapterURL: String, sourceID: String, configuration: String? = nil) -> AsyncStream<Bool> {
         let url = fileURL(bookURL: bookURL, chapterURL: chapterURL)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let id = UUID()
+        let entry = try? read(bookURL: bookURL, chapterURL: chapterURL, markUsed: false)
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            observers[url, default: [:]][id] = AvailabilityObserver(sourceID: sourceID, configuration: configuration, continuation: continuation)
+            continuation.yield(entry?.isReadable(from: sourceID, configuration: configuration) ?? false)
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.endObservation(url: url, id: id) }
+            }
+        }
+    }
+
+    private func endObservation(url: URL, id: UUID) {
+        observers[url]?[id] = nil
+        if observers[url]?.isEmpty == true { observers[url] = nil }
+    }
+
+    private func notify(_ url: URL, entry: CachedChapterContent? = nil) {
+        versions.values.removeObject(forKey: url as NSURL)
+        if entry == nil || entry?.editedByReader == true { pendingWrites[url] = nil }
+        guard let observers = observers[url] else { return }
+        for observer in observers.values {
+            observer.continuation.yield(entry?.isReadable(from: observer.sourceID, configuration: observer.configuration) ?? false)
+        }
+    }
+
+    private func read(bookURL: String, chapterURL: String, markUsed: Bool) throws -> CachedChapterContent? {
+        try prepareStorage()
+        let url = fileURL(bookURL: bookURL, chapterURL: chapterURL)
+        if let entry = recent?.object(forKey: url as NSURL) {
+            if !markUsed, FileManager.default.fileExists(atPath: url.path) { return entry.value }
+            do {
+                try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+                return entry.value
+            } catch {
+                recent?.removeObject(forKey: url as NSURL)
+            }
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            if let value = try offlineFiles?.content(book: bookURL, chapter: chapterURL) { return value }
+            versions.values.removeObject(forKey: url as NSURL)
+            return nil
+        }
         do {
-            let value = try JSONDecoder().decode(CachedChapterContent.self, from: Data(contentsOf: url, options: .mappedIfSafe))
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            let value = try JSONDecoder().decode(CachedChapterContent.self, from: data)
             guard value.bookURL == bookURL, value.chapterURL == chapterURL, !value.content.isEmpty else {
                 try? FileManager.default.removeItem(at: url)
+                notify(url)
                 throw ChapterContentCacheError.invalidEntry
             }
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+            if markUsed { try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path) }
+            recent?.setObject(MemoryEntry(value), forKey: url as NSURL, cost: data.count)
             return value
         } catch let error as ChapterContentCacheError {
             throw error
         } catch {
             try? FileManager.default.removeItem(at: url)
+            notify(url)
             return nil
         }
     }
 
     public func save(_ entry: CachedChapterContent) throws {
         try write(entry)
+        if let sizeUpperBound, recent != nil, sizeUpperBound <= byteLimit { return }
         try pruneIfNeeded()
     }
 
     private func write(_ entry: CachedChapterContent) throws {
+        try prepareStorage()
         guard !entry.bookURL.isEmpty, !entry.chapterURL.isEmpty, !entry.content.isEmpty else {
             throw ChapterContentCacheError.invalidEntry
         }
@@ -93,15 +376,27 @@ public actor ChapterContentCache {
             throw ChapterContentCacheError.entryTooLarge(Self.maximumEntryBytes)
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try data.write(to: fileURL(bookURL: entry.bookURL, chapterURL: entry.chapterURL), options: .atomic)
+        let url = fileURL(bookURL: entry.bookURL, chapterURL: entry.chapterURL)
+        if let offlineFiles, FileManager.default.fileExists(atPath: offlineFiles.page(entry.bookURL, entry.chapterURL).path) {
+            try offlineFiles.save(entry)
+        }
+        try data.write(to: url, options: .atomic)
+        recent?.setObject(MemoryEntry(entry), forKey: url as NSURL, cost: data.count)
+        notify(url, entry: entry)
+        // Counting the full size of replacements can only overestimate usage.
+        if let sizeUpperBound { self.sizeUpperBound = sizeUpperBound + data.count }
     }
 
     public func remove(bookURL: String) throws {
+        try prepareStorage()
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         let prefix = digest(bookURL) + "-"
+        pendingWrites = pendingWrites.filter { !$0.key.lastPathComponent.hasPrefix(prefix) }
         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             where url.lastPathComponent.hasPrefix(prefix) {
             try FileManager.default.removeItem(at: url)
+            recent?.removeObject(forKey: url as NSURL)
+            notify(url)
         }
     }
 
@@ -139,14 +434,25 @@ public actor ChapterContentCache {
     }
 
     public func remove(bookURL: String, chapterURL: String) throws {
+        try prepareStorage()
         let url = fileURL(bookURL: bookURL, chapterURL: chapterURL)
+        pendingWrites[url] = nil
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try FileManager.default.removeItem(at: url)
+        recent?.removeObject(forKey: url as NSURL)
+        notify(url)
     }
 
     public func removeAll() throws {
+        pendingWrites.removeAll()
+        try prepareStorage()
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         try FileManager.default.removeItem(at: directory)
+        recent?.removeAllObjects()
+        versions.values.removeAllObjects()
+        for url in observers.keys { notify(url) }
+        sizeUpperBound = 0
+        storageReady = false
     }
 
     public func statistics() throws -> (entries: Int, bytes: Int) {
@@ -154,6 +460,27 @@ public actor ChapterContentCache {
         return (files.count, files.reduce(0) { $0 + $1.size })
     }
 
+    private var byteLimit: Int {
+        maximumTotalBytes ?? ApplicationSettingsStore.shared.settings.chapterCacheMB * 1024 * 1024
+    }
+
+    public func pruneIfNeeded() throws {
+        let limit = byteLimit
+        let files = try cacheFiles()
+        var total = files.reduce(0) { $0 + $1.size }
+        if total > limit {
+            for oldest in files.sorted(by: { $0.modified < $1.modified }) {
+                try FileManager.default.removeItem(at: oldest.url)
+                recent?.removeObject(forKey: oldest.url as NSURL)
+                notify(oldest.url)
+                total -= oldest.size
+                if total <= limit { break }
+            }
+        }
+        sizeUpperBound = total
+    }
+
+    /// 列出已缓存正文的章节地址（自定义缓存目录视图使用）。
     public func cachedChapterURLs(bookURL: String, among chapters: [BookChapter]) throws -> Set<String> {
         let digests = try cachedChapterDigests(bookURL: bookURL)
         guard !digests.isEmpty else { return [] }
@@ -163,17 +490,8 @@ public actor ChapterContentCache {
         })
     }
 
-    public func pruneIfNeeded() throws {
-        let maximumTotalBytes = maximumTotalBytes ?? ApplicationSettingsStore.shared.settings.chapterCacheMB * 1024 * 1024
-        var files = try cacheFiles()
-        var total = files.reduce(0) { $0 + $1.size }
-        guard total > maximumTotalBytes else { return }
-        files.sort { $0.modified < $1.modified }
-        for oldest in files {
-            guard total > maximumTotalBytes else { break }
-            try FileManager.default.removeItem(at: oldest.url)
-            total -= oldest.size
-        }
+    public func cachedChapterURLs(bookURL: String, among chapters: [BookChapter]) async -> Set<String> {
+        (try? cachedChapterURLs(bookURL: bookURL, among: chapters)) ?? []
     }
 
     private func cachedChapterDigests(bookURL: String) throws -> Set<String> {
@@ -194,6 +512,7 @@ public actor ChapterContentCache {
     }
 
     private func cacheFiles() throws -> [(url: URL, size: Int, modified: Date)] {
+        try prepareStorage()
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         return try FileManager.default.contentsOfDirectory(
             at: directory,
@@ -242,7 +561,7 @@ public enum ChapterCachePlanner {
         guard !chapters.isEmpty, limit.map({ $0 > 0 }) ?? true else { return [] }
         let start = min(max(startIndex, 0), chapters.count - 1)
         var jobs: [ChapterCacheJob] = []
-        for index in chapters.indices where index >= start && !chapters[index].isVolume {
+        for index in start..<chapters.count where !chapters[index].isVolume {
             let nextURL = chapters[(index + 1)...].first(where: { !$0.isVolume })?.url
             jobs.append(.init(chapter: chapters[index], nextChapterURL: nextURL))
             if let limit, jobs.count >= limit { break }
@@ -255,7 +574,11 @@ public struct CoordinatedChapterContent: Sendable {
     public var report: ChapterContentReport
     public var loadedFromCache: Bool
 
-    public init(report: ChapterContentReport, loadedFromCache: Bool) {
+    var cacheEntry: CachedChapterContent?
+    public var stamp: ChapterContentStamp?
+
+    public init(report: ChapterContentReport, loadedFromCache: Bool, stamp: ChapterContentStamp? = nil) {
+        self.stamp = stamp
         self.report = report
         self.loadedFromCache = loadedFromCache
     }
@@ -277,24 +600,25 @@ public enum ChapterPrefetchResult: Sendable, Equatable {
 public actor ChapterContentCoordinator {
     private let loader: any ChapterContentLoading
     private let cache: ChapterContentCache
-    private struct RequestKey: Hashable {
-        let book: String
-        let chapter: String
-        let source: String
-        let next: String?
-        let maxPages: Int
-        let generation: Int
-    }
-    private struct Download: Sendable {
-        let report: ChapterContentReport
-        var cacheError: String? = nil
-    }
-    private var requests: [RequestKey: (id: UUID, task: Task<Download, Never>)] = [:]
-    private var requestGenerations: [String: Int] = [:]
 
     public init(loader: any ChapterContentLoading = NetworkBookService(), cache: ChapterContentCache = .live()) {
         self.loader = loader
         self.cache = cache
+    }
+
+    public func cachedContent(book: Book, chapter: BookChapter, source: BookSource) async -> CoordinatedChapterContent? {
+        guard let (cached, stamp) = try? await cache.stampedContent(bookURL: book.bookUrl, chapterURL: chapter.url,
+                                                                 sourceID: source.id, configuration: source.chapterConfiguration) else { return nil }
+        // Older releases stored text subContent separately. Keep those downloads readable offline.
+        let textSupplement = source.bookSourceType == 0 ? cached.supplementalContent : nil
+        let content = [cached.content, textSupplement].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        var result = CoordinatedChapterContent(report: .init(
+            title: cached.title,
+            content: content,
+            supplementalContent: source.bookSourceType == 0 ? nil : cached.supplementalContent
+        ), loadedFromCache: true, stamp: stamp)
+        result.cacheEntry = cached
+        return result
     }
 
     public func load(
@@ -305,86 +629,72 @@ public actor ChapterContentCoordinator {
         maxPages: Int = 20,
         forceRefresh: Bool = false
     ) async -> CoordinatedChapterContent {
-        if forceRefresh { cancelRequests(bookURL: book.bookUrl) }
-        if !forceRefresh, let cached = try? await cache.load(bookURL: book.bookUrl, chapterURL: chapter.url),
-                  cached.sourceID == nil || cached.sourceID == source.id {
-            // Older versions stored text subContent separately, while the
-            // reader only consumed content. Preserve those offline caches.
-            let textSupplement = source.bookSourceType == 0 ? cached.supplementalContent : nil
-            let content = [cached.content, textSupplement].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
-            return .init(report: .init(
-                title: cached.title,
-                content: content,
-                supplementalContent: source.bookSourceType == 0 ? nil : cached.supplementalContent
-            ), loadedFromCache: true)
+        if !forceRefresh, let cached = await cachedContent(book: book, chapter: chapter, source: source) {
+            return cached
         }
-        let download = await download(book: book, chapter: chapter, source: source, nextChapterURL: nextChapterURL, maxPages: maxPages)
-        return .init(report: download.report, loadedFromCache: false)
-    }
-
-    private func download(book: Book, chapter: BookChapter, source: BookSource,
-                          nextChapterURL: String?, maxPages: Int) async -> Download {
-        let generation = requestGenerations[book.bookUrl, default: 0]
-        let key = RequestKey(book: book.bookUrl, chapter: chapter.url, source: source.id,
-                             next: nextChapterURL, maxPages: maxPages, generation: generation)
-        let request: (id: UUID, task: Task<Download, Never>)
-        if let existing = requests[key] { request = existing }
-        else {
-            let task = Task { [loader, cache] in
-                let report = await loader.loadContent(book: book, chapter: chapter, source: source,
-                                                      nextChapterURL: nextChapterURL, maxPages: maxPages)
-                guard !Task.isCancelled, requestGenerations[book.bookUrl, default: 0] == generation else {
-                    return Download(report: .init(diagnostics: [.init(severity: .error, code: "content.cancelled",
-                        message: "章节请求已取消", rule: chapter.url)]))
-                }
-                guard !report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      !report.diagnostics.contains(where: { $0.severity == .error }) else { return Download(report: report) }
-                do {
-                    try await cache.save(.init(bookURL: book.bookUrl, chapterURL: chapter.url, title: report.title,
-                        content: report.content, supplementalContent: report.supplementalContent, sourceID: source.id))
-                    return Download(report: report)
-                } catch { return Download(report: report, cacheError: error.localizedDescription) }
-            }
-            request = (UUID(), task)
-            requests[key] = request
+        guard !Task.isCancelled else { return .init(report: .init(), loadedFromCache: false) }
+        let original = await cache.beginRequest(bookURL: book.bookUrl, chapterURL: chapter.url,
+                                                sourceID: source.id, replacesEdits: forceRefresh)
+        let signature = source.chapterConfiguration
+        let report = await loader.loadContent(
+            book: book,
+            chapter: chapter,
+            source: source,
+            nextChapterURL: nextChapterURL,
+            maxPages: maxPages
+        )
+        var result = await store(report, book: book, chapter: chapter, source: source,
+                                 configuration: signature, original: original)
+        await cache.endRequest(original)
+        if result.cacheEntry == nil, !report.content.isEmpty,
+           !report.diagnostics.contains(where: { $0.severity == .error }),
+           let winner = await cachedContent(book: book, chapter: chapter, source: source) {
+            result = winner
         }
-        let result = await request.task.value
-        if requests[key]?.id == request.id { requests[key] = nil }
+        if original.loginRevision != BookSourceRuntimeStore.shared.loginRevision(for: source.id), !result.loadedFromCache {
+            return .init(report: .init(diagnostics: [.init(severity: .warning, code: "content.configurationChanged",
+                                                           message: "书源配置已变更，请重新加载本章。", rule: chapter.url)]),
+                         loadedFromCache: false)
+        }
         return result
     }
 
-    private func cancelRequests(bookURL: String) {
-        requestGenerations[bookURL, default: 0] &+= 1
-        for (key, request) in requests where key.book == bookURL {
-            request.task.cancel()
-            requests[key] = nil
-        }
+    @discardableResult
+    public func saveContent(_ report: ChapterContentReport, book: Book, chapter: BookChapter, source: BookSource) async -> ChapterContentStamp? {
+        await store(report, book: book, chapter: chapter, source: source,
+                    configuration: source.chapterConfiguration, original: nil).stamp
     }
 
-    public func saveContent(_ report: ChapterContentReport, book: Book, chapter: BookChapter, source: BookSource) async {
-        if !Task.isCancelled, !report.diagnostics.contains(where: { $0.severity == .error }),
-           !report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try? await cache.save(.init(
-                bookURL: book.bookUrl,
-                chapterURL: chapter.url,
-                title: report.title,
-                content: report.content,
-                supplementalContent: report.supplementalContent,
-                sourceID: source.id
-            ))
-        }
+    private func store(_ report: ChapterContentReport, book: Book, chapter: BookChapter, source: BookSource,
+                       configuration: String, original: ChapterWriteRequest?) async -> CoordinatedChapterContent {
+        var result = CoordinatedChapterContent(report: report, loadedFromCache: false)
+        guard !Task.isCancelled, !report.diagnostics.contains(where: { $0.severity == .error }),
+              !report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return result }
+        var entry = CachedChapterContent(bookURL: book.bookUrl, chapterURL: chapter.url, title: report.title,
+                                         content: report.content, supplementalContent: report.supplementalContent, sourceID: source.id)
+        entry.configuration = configuration
+        result.stamp = try? await cache.storeAndStamp(entry, ifCurrent: original)
+        if result.stamp != nil { result.cacheEntry = entry }
+        return result
+    }
+
+    @discardableResult
+    func retainForOffline(_ page: CachedChapterContent, in files: OfflineEditionFiles) async throws -> CachedChapterContent {
+        try await cache.retainForOffline(page, in: files)
     }
 
     public func saveEditedContent(book: Book, chapter: BookChapter, title: String?, content: String) async throws {
         let value = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { throw ChapterContentCacheError.invalidEntry }
-        try await cache.save(.init(
+        var entry = CachedChapterContent(
             bookURL: book.bookUrl,
             chapterURL: chapter.url,
             title: title,
             content: content,
             sourceID: book.origin
-        ))
+        )
+        entry.editedByReader = true
+        try await cache.save(entry)
     }
 
     @discardableResult
@@ -394,9 +704,12 @@ public actor ChapterContentCoordinator {
         source: BookSource,
         nextChapterURL: String? = nil
     ) async -> Bool {
-        await prefetchResult(book: book, chapter: chapter, source: source, nextChapterURL: nextChapterURL) == .downloaded
+        let result = await load(book: book, chapter: chapter, source: source, nextChapterURL: nextChapterURL)
+        return !result.loadedFromCache && !Task.isCancelled && !result.report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !result.report.diagnostics.contains(where: { $0.severity == .error })
     }
 
+    /// 供目录批量缓存使用：区分已缓存、新下载与失败原因。
     public func prefetchResult(
         book: Book,
         chapter: BookChapter,
@@ -404,27 +717,25 @@ public actor ChapterContentCoordinator {
         nextChapterURL: String? = nil
     ) async -> ChapterPrefetchResult {
         guard !Task.isCancelled else { return .failed("缓存已停止") }
-        if let cached = try? await cache.load(bookURL: book.bookUrl, chapterURL: chapter.url),
-           cached.sourceID == nil || cached.sourceID == source.id { return .cached }
-        let result = await download(book: book, chapter: chapter, source: source, nextChapterURL: nextChapterURL, maxPages: 20)
-        let report = result.report
+        if await cachedContent(book: book, chapter: chapter, source: source) != nil { return .cached }
+        let result = await load(book: book, chapter: chapter, source: source, nextChapterURL: nextChapterURL)
         guard !Task.isCancelled else { return .failed("缓存已停止") }
-        if let error = report.diagnostics.first(where: { $0.severity == .error }) {
+        if result.loadedFromCache { return .cached }
+        if let error = result.report.diagnostics.first(where: { $0.severity == .error }) {
             return .failed(error.message)
         }
-        guard !report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !result.report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .failed("书源未返回正文")
         }
-        if let error = result.cacheError { return .failed(error) }
         return .downloaded
     }
 
-    public func invalidate(bookURL: String) async {
-        cancelRequests(bookURL: bookURL)
-        try? await cache.remove(bookURL: bookURL)
+    public func copyContents(from oldBook: Book, chapters oldChapters: [BookChapter],
+                             to newBook: Book, chapters newChapters: [BookChapter]) async {
+        _ = try? await cache.copyContents(from: oldBook, chapters: oldChapters, to: newBook, chapters: newChapters)
     }
 
-    public func cachedChapterURLs(bookURL: String, among chapters: [BookChapter]) async -> Set<String> {
-        (try? await cache.cachedChapterURLs(bookURL: bookURL, among: chapters)) ?? []
+    public func invalidate(bookURL: String) async {
+        try? await cache.remove(bookURL: bookURL)
     }
 }

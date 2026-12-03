@@ -1,4 +1,12 @@
+import CryptoKit
+import ImageIO
 import SwiftUI
+
+extension FormatStyle where Self == ByteCountFormatStyle {
+    static var readingFileSize: Self {
+        .byteCount(style: .file, spellsOutZero: false).locale(Locale(identifier: "zh-Hans"))
+    }
+}
 
 struct ReadingUnavailableView<Label: View, Description: View, Actions: View>: View {
     private let label: Label
@@ -176,14 +184,19 @@ enum ReadingTheme {
     static let coral = Color(red: 0.76, green: 0.48, blue: 0.27)
     static let paper = Color(red: 0.965, green: 0.945, blue: 0.895)
     static let ink = Color.primary
-    static let canvas = adaptive(0xFCFCFC, dark: 0x111113)
+    static let canvasColor = adaptiveUIColor(0xFCFCFC, dark: 0x111113)
+    static let canvas = Color(uiColor: canvasColor)
     static let groupedCanvas = adaptive(0xF3F3F4, dark: 0x1C1C1F)
     static let surface = adaptive(0xFFFFFF, dark: 0x232326)
     static let separator = adaptive(0xE6E6E8, dark: 0x363639)
     static let onAccent = Color.white
 
     private static func adaptive(_ light: UInt32, dark: UInt32) -> Color {
-        Color(uiColor: UIColor { traits in
+        Color(uiColor: adaptiveUIColor(light, dark: dark))
+    }
+
+    private static func adaptiveUIColor(_ light: UInt32, dark: UInt32) -> UIColor {
+        UIColor { traits in
             let hex = traits.userInterfaceStyle == .dark ? dark : light
             return UIColor(
                 red: CGFloat((hex >> 16) & 0xff) / 255,
@@ -191,7 +204,7 @@ enum ReadingTheme {
                 blue: CGFloat(hex & 0xff) / 255,
                 alpha: 1
             )
-        })
+        }
     }
 }
 
@@ -275,12 +288,99 @@ struct ReadingProgressLine: View {
     }
 }
 
+private final class BookCoverCache: @unchecked Sendable {
+    static let shared = BookCoverCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 180
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
+    func image(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: UIImage, forKey key: String) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key as NSString, cost: max(cost, 1))
+    }
+
+    nonisolated static func load(remoteURL: String, source: BookSource?, bookURL: String?, maxPixelSize: Int) async -> UIImage? {
+        var key = "\(remoteURL)#\(maxPixelSize)"
+        let data: Data?
+        if remoteURL.hasPrefix("data:image/") {
+            if let cached = shared.image(forKey: key) { return cached }
+            guard let comma = remoteURL.firstIndex(of: ",") else { return nil }
+            let encoded = String(remoteURL[remoteURL.index(after: comma)...])
+            data = await Task.detached(priority: .userInitiated) {
+                Data(base64Encoded: encoded, options: .ignoreUnknownCharacters)
+            }.value
+        } else if let url = URL(string: remoteURL), url.isFileURL, source == nil {
+            if let cached = shared.image(forKey: key) { return cached }
+            data = await Task.detached(priority: .userInitiated) { try? Data(contentsOf: url) }.value
+        } else {
+            guard let request = try? await LegadoURLBuilder().coverRequest(remoteURL, source: source, bookURL: bookURL),
+                  let url = request.url else { return nil }
+            let headers = (request.allHTTPHeaderFields ?? [:]).map { [$0.key.lowercased(), $0.value] }
+                .sorted { $0[0] < $1[0] }
+            let identity = [[source?.id ?? "", url.absoluteString, String(maxPixelSize)]] + headers
+            guard let encoded = try? JSONEncoder().encode(identity) else { return nil }
+            key = Data(SHA256.hash(data: encoded)).base64EncodedString()
+            if let cached = shared.image(forKey: key) { return cached }
+            guard let response = try? await URLSessionHTTPTransport.shared.data(for: request),
+                  (200..<300).contains(response.statusCode) else { return nil }
+            data = response.data
+        }
+        guard let data, !data.isEmpty, !Task.isCancelled else { return nil }
+        let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            if let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+               ] as CFDictionary) {
+                return UIImage(cgImage: thumbnail)
+            }
+            return UIImage(data: data)
+        }.value
+        if let decoded {
+            shared.store(decoded, forKey: key)
+        }
+        return decoded
+    }
+}
+
 struct BookCoverArtwork: View {
     let title: String
     var author: String = ""
     var remoteURL: String?
+    var source: BookSource?
+    var bookURL: String?
     var width: CGFloat = 68
     var height: CGFloat = 96
+
+    @State private var loadedImage: UIImage?
+    private struct CoverInput: Equatable {
+        let url: String
+        let pixels: Int
+        let sourceID, header, bookURL: String?
+        let usesCookies: Bool?
+        let loginRevision: UInt64
+    }
+    @State private var loadedKey: CoverInput?
+
+    private var targetMaxPixelSize: Int {
+        min(max(Int(ceil(max(width, height) * 3)), 96), 480)
+    }
+
+    private var cacheKey: CoverInput? {
+        guard let remoteURL, !remoteURL.isEmpty else { return nil }
+        return CoverInput(url: remoteURL, pixels: targetMaxPixelSize, sourceID: source?.id, header: source?.header,
+                          bookURL: bookURL, usesCookies: source?.enabledCookieJar,
+                          loginRevision: source.map { BookSourceRuntimeStore.shared.loginRevision(for: $0.id) } ?? 0)
+    }
 
     private var coverStyle: Int {
         switch title {
@@ -300,20 +400,16 @@ struct BookCoverArtwork: View {
     }
 
     var body: some View {
+        let displayImage: UIImage? = if let cacheKey {
+            loadedKey == cacheKey ? loadedImage : nil
+        } else {
+            nil
+        }
         Group {
-            if let remoteURL, remoteURL.hasPrefix("data:image/"),
-               let comma = remoteURL.firstIndex(of: ","),
-               let data = Data(base64Encoded: String(remoteURL[remoteURL.index(after: comma)...])),
-               let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFill()
+            if let displayImage {
+                Image(uiImage: displayImage).resizable().scaledToFill()
             } else {
-                AsyncImage(url: remoteURL.flatMap(URL.init(string:))) { phase in
-                    if case .success(let image) = phase {
-                        image.resizable().scaledToFill()
-                    } else {
-                        placeholder
-                    }
-                }
+                placeholder
             }
         }
         .frame(width: width, height: height)
@@ -326,6 +422,19 @@ struct BookCoverArtwork: View {
                 .strokeBorder(.black.opacity(0.08), lineWidth: 0.5)
         }
         .accessibilityHidden(true)
+        .task(id: cacheKey) {
+            guard let remoteURL, !remoteURL.isEmpty, let key = cacheKey else {
+                loadedKey = nil
+                loadedImage = nil
+                return
+            }
+            if let decoded = await BookCoverCache.load(remoteURL: remoteURL, source: source, bookURL: bookURL,
+                                                       maxPixelSize: targetMaxPixelSize),
+               !Task.isCancelled {
+                loadedKey = key
+                loadedImage = decoded
+            }
+        }
     }
 
     private var placeholder: some View {

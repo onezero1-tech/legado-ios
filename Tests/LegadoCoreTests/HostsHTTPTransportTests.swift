@@ -67,6 +67,30 @@ struct HostsHTTPTransportTests {
         #expect(!response.decodedText.contains("PRIVATE"))
     }
 
+    @Test func commentPaginationStopsBeforeFollowingCrossOriginRedirect() async throws {
+        let server = try HostsLoopbackServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "legado.comments.redirect.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ApplicationSettingsStore(defaults: defaults)
+        var settings = ApplicationSettings()
+        settings.hosts = "127.0.0.1 books.invalid"
+        try store.save(settings)
+        let transport = URLSessionHTTPTransport(settingsStore: store)
+        var page = try LegadoURLBuilder().prepare("http://127.0.0.1:\(port)/redirect",
+                                                  defaultHeaders: ["X-Reader-Token": "private"])
+        page.redirectOrigin = page.url
+        do {
+            _ = try await transport.data(for: page.urlRequest(timeout: 3))
+            Issue.record("不应跟随跨域分页重定向")
+        } catch HTTPClientError.statusResponse(let redirect) {
+            #expect(redirect.statusCode == 302)
+            #expect(redirect.finalURL == page.url)
+        }
+    }
+
     @Test func databaseCompactionPreservesUserData() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -78,7 +102,7 @@ struct HostsHTTPTransportTests {
     }
 }
 
-private final class HostsLoopbackServer: @unchecked Sendable {
+final class HostsLoopbackServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "legado.hosts.loopback.test")
     private let listener: NWListener
     private var continuation: CheckedContinuation<UInt16, Error>?
@@ -127,7 +151,9 @@ private final class HostsLoopbackServer: @unchecked Sendable {
             if buffer.range(of: Data("\r\n\r\n".utf8)) != nil {
                 let text = String(decoding: buffer, as: UTF8.self)
                 var response: Data
-                if text.hasPrefix("GET /redirect "), let port = connection.currentPath?.localEndpoint,
+                if text.hasPrefix("GET /login ") {
+                    response = Data("HTTP/1.1 302 Found\r\nLocation: /chapter\r\nSet-Cookie: session=renewed; Path=/chapter\r\nContent-Length: 0\r\n\r\n".utf8)
+                } else if text.hasPrefix("GET /redirect "), let port = connection.currentPath?.localEndpoint,
                    case .hostPort(_, let localPort) = port {
                     response = Data("HTTP/1.1 302 Found\r\nLocation: http://books.invalid:\(localPort.rawValue)/chapter\r\nContent-Length: 0\r\n\r\n".utf8)
                 } else {
