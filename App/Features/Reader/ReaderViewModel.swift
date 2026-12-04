@@ -253,10 +253,22 @@ final class ReaderViewModel: ObservableObject {
     private var previousChanges: [RuleChangePreview] = []
     private var continuationChanges: [RuleChangePreview] = []
     private(set) var hasImageContent = false
+    /// 视频源（bookSourceType 4）章节的可播放地址；nil 时 content 是源返回的失败提示文本。
+    @Published private(set) var videoURL: String?
+    private(set) var hasVideoContent = false
     var imageSource: BookSource { source ?? BookSource(bookSourceUrl: book.origin, bookSourceName: book.originName) }
 
     private func updateImageBlocks() {
         hasImageContent = false
+        hasVideoContent = false
+        videoURL = nil
+        if source?.bookSourceType == 4 {
+            let media = ChapterMediaParser.mediaURL(in: content)
+            videoURL = media
+            hasVideoContent = media != nil
+            imageBlocks = []
+            return
+        }
         let allowBareURLs = source?.bookSourceType == 2 || source?.ruleContent?.imageStyle?.uppercased() == "FULL"
         guard allowBareURLs || content.range(of: "<img", options: .caseInsensitive) != nil
                 || content.range(of: "<mip-img", options: .caseInsensitive) != nil
@@ -377,7 +389,7 @@ final class ReaderViewModel: ObservableObject {
     }
 
     func prepareContinuousReading(rules: [ReplaceRule]) async {
-        guard hasLoadedCurrentChapter, !hasImageContent else { return }
+        guard hasLoadedCurrentChapter, !hasImageContent, !hasVideoContent else { return }
         if scrollChapters.isEmpty {
             scrollChapters = [scrollChapterForCurrentContent()]
         }

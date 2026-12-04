@@ -419,7 +419,7 @@ struct ReaderView: View {
     @ViewBuilder
     private var readerHardwareOverlay: some View {
         if volumePaging && readerSessionActive && scenePhase == .active && !pausesAutoReading &&
-            !speech.isSpeaking && !speech.isPaused && !model.hasImageContent && sourceSwitchBook == nil &&
+            !speech.isSpeaking && !speech.isPaused && !model.hasImageContent && !model.hasVideoContent && sourceSwitchBook == nil &&
             !interaction.isPresenting && !waitingForChapter {
             ReaderVolumeInput(input: hardwareInput).frame(width: 1, height: 1)
         }
@@ -820,7 +820,30 @@ struct ReaderView: View {
     }
 
     @ViewBuilder private var readerSurface: some View {
-        if model.hasImageContent, let chapter = model.currentChapter {
+        if model.imageSource.bookSourceType == 4, let chapter = model.currentChapter {
+            VStack(spacing: 0) {
+                ReaderVideoView(url: model.videoURL ?? "", title: chapter.title,
+                    failureMessage: model.videoURL == nil
+                        ? (model.content.isEmpty ? "正在解析播放地址…" : model.content) : "",
+                    progressKey: chapter.url,
+                    background: activeBackgroundImage == nil ? resolvedStyle.background : .clear,
+                    foreground: resolvedStyle.foreground,
+                    onPosition: { position, page, count in
+                        readerPosition = position
+                        currentPage = page
+                        totalPages = count
+                    }, onTap: { showsReaderMenu.toggle() })
+                HStack {
+                    Button("上一集") { moveChapter(-1) }.disabled(!model.canGoPrevious)
+                    Spacer()
+                    Text(chapter.title).font(.caption).lineLimit(1)
+                    Spacer()
+                    Button("下一集") { moveChapter(1) }.disabled(!model.canGoNext)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 10)
+                .foregroundStyle(foregroundColor)
+            }
+        } else if model.hasImageContent, let chapter = model.currentChapter {
             VStack(spacing: 0) {
                 ReaderComicView(blocks: model.imageBlocks, source: model.imageSource, book: model.book, chapter: chapter,
                     background: activeBackgroundImage == nil ? resolvedStyle.background : .clear,
@@ -879,7 +902,7 @@ struct ReaderView: View {
     }
 
     private var mediaChapters: [ReaderScrollChapter] {
-        guard !model.hasImageContent else { return [] }
+        guard !model.hasImageContent, !model.hasVideoContent else { return [] }
         let chapters = pageAnimation == 3 ? model.visibleScrollChapters :
             [ReaderScrollChapter(id: model.currentIndex, title: model.title, content: model.content)]
         return chapters.filter { $0.content.contains("<") }
@@ -1310,7 +1333,7 @@ struct ReaderView: View {
                     showsReaderMenu = false
                     activeSheet = .autoRead
                 }
-                .disabled(model.hasImageContent)
+                .disabled(model.hasImageContent || model.hasVideoContent)
                 Button("停止自动阅读", systemImage: "stop", role: .destructive) {
                     isAutoReading = false
                 }
@@ -1319,7 +1342,7 @@ struct ReaderView: View {
                     showsReaderMenu = false
                     activeSheet = .autoRead
                 }
-                .disabled(model.hasImageContent)
+                .disabled(model.hasImageContent || model.hasVideoContent)
             }
             Divider()
             Button(resolvedStyle.id == "night" ? "切换为日间" : "切换为夜间", systemImage: resolvedStyle.id == "night" ? "sun.max" : "moon") {
@@ -1382,7 +1405,7 @@ struct ReaderView: View {
                     isActive: speech.hasActivePlayback,
                     action: speech.hasActivePlayback ? stopSpeechIfNeeded : toggleSpeech
                 )
-                .disabled(model.hasImageContent)
+                .disabled(model.hasImageContent || model.hasVideoContent)
                 readerChromeAction("textformat.size", "外观") {
                     showsReaderMenu = false
                     activeSheet = .appearance
@@ -3380,7 +3403,7 @@ struct ReaderView: View {
     }
 
     private func startConfiguredSpeech(from position: Int? = nil) {
-        guard !model.hasImageContent, !model.content.isEmpty else {
+        guard !model.hasImageContent, !model.hasVideoContent, !model.content.isEmpty else {
             stopSpeechIfNeeded()
             return
         }

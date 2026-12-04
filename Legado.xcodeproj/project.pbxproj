@@ -159,6 +159,7 @@
         ED1000000000000000000003 /* EPUBReaderIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED2000000000000000000003; };
 		C01800000000000000000001 /* ChapterImages.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01700000000000000000001; };
 		C01800000000000000000002 /* ReaderComicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01700000000000000000002; };
+		C01800000000000000000003 /* ReaderVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01700000000000000000003; };
 		D81000000000000000000001 /* ReaderPresentationStages.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000001 /* ReaderPresentationStages.swift */; };
 		D81000000000000000000002 /* WebViewChallengePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000002 /* WebViewChallengePolicy.swift */; };
 		D81000000000000000000003 /* WebKitSourceExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000003 /* WebKitSourceExecutor.swift */; };
@@ -333,6 +334,7 @@ C73A01E850A644DD9F76E102 = {isa = PBXBuildFile; productRef = C73A01E850A644DD9F7
         ED2000000000000000000003 /* EPUBReaderIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/EPUBReaderIntegrationTests.swift; sourceTree = SOURCE_ROOT; };
 		C01700000000000000000001 /* ChapterImages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/ChapterImages.swift; sourceTree = SOURCE_ROOT; };
 		C01700000000000000000002 /* ReaderComicView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Reader/ReaderComicView.swift; sourceTree = SOURCE_ROOT; };
+		C01700000000000000000003 /* ReaderVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Reader/ReaderVideoView.swift; sourceTree = SOURCE_ROOT; };
 		D82000000000000000000001 /* ReaderPresentationStages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPresentationStages.swift; sourceTree = "<group>"; };
 		D82000000000000000000002 /* WebViewChallengePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewChallengePolicy.swift; sourceTree = "<group>"; };
 		D82000000000000000000003 /* WebKitSourceExecutor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebKitSourceExecutor.swift; sourceTree = "<group>"; };
@@ -482,6 +484,7 @@ A6E631497CD1D6F76E1FE663 /* LibrarySyncCoordinator.swift */ = {isa = PBXFileRefe
 				C7F100000000000000000000 /* ReaderInlineMedia.swift */,
 				EB2000000000000000000003 /* EPUBIllustrationsView.swift */,
 				C01700000000000000000002 /* ReaderComicView.swift */,
+				C01700000000000000000003 /* ReaderVideoView.swift */,
 				D82000000000000000000001 /* ReaderPresentationStages.swift */,
 			);
 			path = Features/Reader;
@@ -933,6 +936,7 @@ A6E631497CD1D6F76E1FE663 /* LibrarySyncCoordinator.swift */ = {isa = PBXFileRefe
 				A10000000000000000000023 /* ReaderTextView.swift in Sources */,
 				BA1000000000000000000071 /* ReaderPageTurn.swift in Sources */,
 				C01800000000000000000002 /* ReaderComicView.swift in Sources */,
+				C01800000000000000000003 /* ReaderVideoView.swift in Sources */,
 				C01800000000000000000001 /* ChapterImages.swift in Sources */,
 				B10000000000000000000029 /* ReaderScrollView.swift in Sources */,
 				A10000000000000000000024 /* ReaderSupport.swift in Sources */,

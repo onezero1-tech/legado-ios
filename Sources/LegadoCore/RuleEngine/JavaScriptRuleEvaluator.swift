@@ -868,7 +868,47 @@ public struct JavaScriptRuleEvaluator: Sendable {
         context.setObject(hexEncodeBytes, forKeyedSubscript: "__legadoHexEncodeBytes" as NSString)
         context.setObject(hmacSHA1, forKeyedSubscript: "__legadoHmacSHA1" as NSString)
         context.setObject(formURLEncode, forKeyedSubscript: "__legadoFormURLEncode" as NSString)
+        installJsoup(in: context)
         context.evaluateScript(Self.javaImporterBootstrap)
+    }
+
+    /// Bridges `Packages.org.jsoup.Jsoup` onto SwiftSoup so sources written for
+    /// Rhino (which expose real Jsoup classes) can parse HTML inside scripts.
+    /// One node store per JS evaluation keeps the lifetime bounded.
+    private func installJsoup(in context: JSContext) {
+        let store = JsoupNodeStore()
+        let parse: @convention(block) (String) -> String = { html in
+            store.putDocument((try? SwiftSoup.parse(html)) ?? JsoupNodeStore.emptyDocument)
+        }
+        let parseBodyFragment: @convention(block) (String) -> String = { html in
+            store.putDocument((try? SwiftSoup.parseBodyFragment(html)) ?? JsoupNodeStore.emptyDocument)
+        }
+        let select: @convention(block) (String, String) -> [String] = { id, query in
+            store.select(id: id, query: query)
+        }
+        let attr: @convention(block) (String, String) -> String = { id, name in
+            store.element(for: id).map { (try? $0.attr(name)) ?? "" } ?? ""
+        }
+        let text: @convention(block) (String) -> String = { id in
+            store.element(for: id).map { (try? $0.text()) ?? "" } ?? ""
+        }
+        let ownText: @convention(block) (String) -> String = { id in
+            store.element(for: id).map { (try? $0.ownText()) ?? "" } ?? ""
+        }
+        let html: @convention(block) (String) -> String = { id in
+            store.element(for: id).map { (try? $0.html()) ?? "" } ?? ""
+        }
+        let tagName: @convention(block) (String) -> String = { id in
+            store.element(for: id).map { (try? $0.tagName()) ?? "" } ?? ""
+        }
+        context.setObject(parse, forKeyedSubscript: "__legadoJsoupParse" as NSString)
+        context.setObject(parseBodyFragment, forKeyedSubscript: "__legadoJsoupParseBody" as NSString)
+        context.setObject(select, forKeyedSubscript: "__legadoJsoupSelect" as NSString)
+        context.setObject(attr, forKeyedSubscript: "__legadoJsoupAttr" as NSString)
+        context.setObject(text, forKeyedSubscript: "__legadoJsoupText" as NSString)
+        context.setObject(ownText, forKeyedSubscript: "__legadoJsoupOwnText" as NSString)
+        context.setObject(html, forKeyedSubscript: "__legadoJsoupHtml" as NSString)
+        context.setObject(tagName, forKeyedSubscript: "__legadoJsoupTagName" as NSString)
     }
 
     private func installJavaBlocks(
@@ -1155,6 +1195,23 @@ public struct JavaScriptRuleEvaluator: Sendable {
                   return getVariable(target);
                 }
                 return responseOf(java.__directRequest('GET', target, null, headers || {}, timeout));
+              };
+              java.head = function (url, headers, timeout) {
+                return responseOf(java.__directRequest('HEAD', String(url), null, headers || {}, timeout));
+              };
+              java.post = function (url, body, headers, timeout) {
+                var raw = java.__directRequest('POST', String(url),
+                  body == null ? '' : String(body), headers || {}, timeout);
+                if (raw.error) {
+                  // 与 java.connect 一致：网络失败不抛错，返回 code 0 供脚本判断。
+                  return { statusCode: function () { return 0; },
+                    body: function () { return raw.error; },
+                    header: function () { return null; },
+                    headers: function () { return {}; },
+                    url: function () { return { toString: function () { return String(url); } } },
+                    successful: function () { return false; } };
+                }
+                return responseOf(raw);
               };
               function extractRule(rule, content, mode, isUrl, unescape) {
                 var fragment = content && typeof content === 'object' && typeof content.__legadoHTML === 'string';
@@ -2058,12 +2115,44 @@ public struct JavaScriptRuleEvaluator: Sendable {
             parseBase64Binary: function (value) { return __legadoBase64DecodeBytes(NativeString(value)); },
             printHexBinary: function (bytes) { return __legadoHexEncodeBytes(checkedBytes(bytes)); }
           });
+          function __legadoJsoupElement(id) {
+            var element = {
+              select: function (css) { return __legadoJsoupElements(__legadoJsoupSelect(id, NativeString(css == null ? '' : css))); },
+              attr: function (name) { return __legadoJsoupAttr(id, NativeString(name == null ? '' : name)); },
+              hasAttr: function (name) { return __legadoJsoupAttr(id, NativeString(name == null ? '' : name)) !== ''; },
+              text: function () { return __legadoJsoupText(id); },
+              ownText: function () { return __legadoJsoupOwnText(id); },
+              html: function () { return __legadoJsoupHtml(id); },
+              tagName: function () { return __legadoJsoupTagName(id); }
+            };
+            return element;
+          }
+          function __legadoJsoupElements(ids) {
+            var list = [];
+            for (var i = 0; i < ids.length; i++) list.push(__legadoJsoupElement(ids[i]));
+            list.size = function () { return list.length; };
+            list.get = function (index) { return list[index]; };
+            list.first = function () { return list.length ? list[0] : null; };
+            list.last = function () { return list.length ? list[list.length - 1] : null; };
+            list.each = list.forEach;
+            list.text = function () {
+              var parts = [];
+              for (var i = 0; i < list.length; i++) parts.push(list[i].text());
+              return parts.join(' ');
+            };
+            return list;
+          }
+          var Jsoup = javaClass('Jsoup', {
+            parse: function (html) { return __legadoJsoupElement(__legadoJsoupParse(NativeString(html == null ? '' : html))); },
+            parseBodyFragment: function (html) { return __legadoJsoupElement(__legadoJsoupParseBody(NativeString(html == null ? '' : html))); }
+          });
           var packages = {
             javax: {
               crypto: { Mac: Mac, Cipher: Cipher, spec: { SecretKeySpec: SecretKeySpec, IvParameterSpec: IvParameterSpec } },
               xml: { bind: { DatatypeConverter: DatatypeConverter } }
             },
             java: { net: { URLEncoder: URLEncoder }, lang: { String: JavaString, Thread: javaClass('Thread', { sleep: __legadoSleep }) }, util: { Base64: Base64, Arrays: Arrays } },
+            org: { jsoup: { Jsoup: Jsoup } },
             android: { util: { Base64: Base64 } }
           };
           Object.freeze(packages.javax.crypto.spec);
@@ -2075,13 +2164,16 @@ public struct JavaScriptRuleEvaluator: Sendable {
           Object.freeze(packages.java.lang);
           Object.freeze(packages.java.util);
           Object.freeze(packages.java);
+          Object.freeze(packages.org.jsoup);
+          Object.freeze(packages.org);
           Object.freeze(packages.android.util);
           Object.freeze(packages.android);
           global.Packages = Object.freeze(packages);
           global.JavaImporter = Object.freeze(function () {
             var imported = Object.create(null);
             var allowedPackages = [packages.java.lang, packages.java.net, packages.java.util,
-              packages.javax.crypto, packages.javax.crypto.spec, packages.javax.xml.bind, packages.android.util];
+              packages.javax.crypto, packages.javax.crypto.spec, packages.javax.xml.bind,
+              packages.org.jsoup, packages.android.util];
             function addClass(value) {
               if (!value || typeof value.__javaSimpleName !== 'string') throw new TypeError('Unsupported Java class import');
               if (!Object.prototype.hasOwnProperty.call(imported, value.__javaSimpleName)) {
@@ -2182,6 +2274,45 @@ private final class JSVariableBox: VariableBoxProxy {
     func put(_ key: String, _ value: String) -> String {
         putVariable(key, value)
         return value
+    }
+}
+
+/// Keeps SwiftSoup nodes alive while a script navigates them through the
+/// `Packages.org.jsoup` bridge. Documents and elements are handed out as
+/// opaque string IDs; a FIFO limit bounds the memory of a single evaluation.
+final class JsoupNodeStore {
+    nonisolated(unsafe) static let emptyDocument: SwiftSoup.Document = {
+        (try? SwiftSoup.parse("<html><body></body></html>")) ?? (try! SwiftSoup.parse(""))
+    }()
+    static let maximumNodes = 2_000
+
+    private var nodes: [String: SwiftSoup.Element] = [:]
+    private var order: [String] = []
+    private var nextID = 0
+
+    func putDocument(_ document: SwiftSoup.Document) -> String {
+        insert(document)
+    }
+
+    func element(for id: String) -> SwiftSoup.Element? {
+        nodes[id]
+    }
+
+    func select(id: String, query: String) -> [String] {
+        guard let element = nodes[id], let matches = try? element.select(query) else { return [] }
+        return matches.array().map { insert($0) }
+    }
+
+    private func insert(_ element: SwiftSoup.Element) -> String {
+        nextID += 1
+        let id = "jsoup:\(nextID)"
+        nodes[id] = element
+        order.append(id)
+        while order.count > Self.maximumNodes, let evicted = order.first {
+            order.removeFirst()
+            nodes.removeValue(forKey: evicted)
+        }
+        return id
     }
 }
 

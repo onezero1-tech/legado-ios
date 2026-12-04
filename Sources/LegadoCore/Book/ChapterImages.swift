@@ -111,6 +111,36 @@ public struct ChapterImageParser: Sendable {
     }
 }
 
+/// Extracts the playable media address of a video chapter (bookSourceType 4).
+/// The content rule of such sources returns one bare stream URL, optionally
+/// followed by a `#.mp4`-style fragment the player front-end uses for format
+/// detection. Anything that is not an http(s) line (e.g. a `⚠` diagnostic the
+/// source emitted instead of a stream) keeps the reader on the error display.
+public enum ChapterMediaParser {
+    public static let mediaExtensions = ["m3u8", "mp4", "m4v", "mov", "webm", "ogv", "mkv", "flv", "ts", "mp3", "aac", "m4a", "flac", "wav"]
+
+    public static func mediaURL(in content: String) -> String? {
+        for rawLine in content.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("http://") || line.hasPrefix("https://") else { continue }
+            guard let url = URL(string: line), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { continue }
+            return line
+        }
+        return nil
+    }
+
+    /// True when the address points at a stream format AVPlayer can play
+    /// directly. Signed CDN URLs usually lack an extension, so absence of one
+    /// is not a failure — the player still attempts the request.
+    public static func isSupportedMediaAddress(_ address: String) -> Bool {
+        guard let url = URL(string: address) else { return false }
+        let path = url.pathComponents.last.map { $0.lowercased() } ?? ""
+        let extension_ = (path as NSString).pathExtension.lowercased()
+        if extension_.isEmpty { return true }
+        return mediaExtensions.contains(extension_)
+    }
+}
+
 public enum ChapterImageError: Error, LocalizedError {
     case unsupportedURL, unsupportedDecode, emptyImage
     public var errorDescription: String? {

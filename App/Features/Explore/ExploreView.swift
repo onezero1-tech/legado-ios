@@ -271,6 +271,8 @@ private struct ExploreSourceIcon: View {
         Group {
             if source.bookSourceType == 1 {
                 Image(systemName: "headphones")
+            } else if source.bookSourceType == 4 {
+                Image(systemName: "tv")
             } else {
                 switch position % 7 {
                 case 0: Image(systemName: "cloud")
