@@ -138,7 +138,7 @@ enum VideoProgressStore {
         if values[chapterURL] == seconds { return }
         values[chapterURL] = seconds
         if values.count > maximumEntries {
-            values = Dictionary(uniqueKeysWithValues: values.prefix(maximumEntries / 2))
+            values = Dictionary(uniqueKeysWithValues: values.prefix(maximumEntries / 2).map { ($0.key, $0.value) })
         }
         UserDefaults.standard.set(values, forKey: storageKey)
     }
